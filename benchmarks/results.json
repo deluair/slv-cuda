@@ -1,0 +1,42 @@
+{
+  "repo": "slv-cuda",
+  "crate": "slv",
+  "domain": "finance",
+  "measured_at_utc": "2026-12-31T01:41:37Z",
+  "primary_host": "m5",
+  "threads_rust": 10,
+  "engines": {
+    "rust_m5": {
+      "median_ms": 778.8761,
+      "scale_ms_median": 778.8761,
+      "peak_rss_mib": 3.344
+    },
+    "c_m5": {
+      "median_ms": 6709.7425,
+      "scale_ms_median": 6709.7425,
+      "peak_rss_mib": 2.281
+    },
+    "python_m5": {
+      "median_ms": 5167.9666,
+      "scale_ms_median": 5167.9666,
+      "peak_rss_mib": 106.141
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 6.635,
+    "rust_vs_c": 8.615
+  },
+  "parity": {
+    "max_abs_diff": 2.15e-07,
+    "max_rel_diff": 2.15e-08,
+    "cos_fft_max_diff": 2.150165219206e-07,
+    "cos_pde_cs_max_diff": 0.001226303622698,
+    "cos_pde_hv_max_diff": 0.001263939425726,
+    "bs_pde_diff": 0.002805521355867,
+    "barrier_pde_diff": 0.0001868817224437,
+    "double_barrier_pde_diff": 0.0005543808851023,
+    "ssvi_arbitrage_free": true,
+    "slv_fp_final_mass": 0.9999999971734,
+    "slv_dupire_reprice_max_diff": 0.03013364307514
+  }
+}

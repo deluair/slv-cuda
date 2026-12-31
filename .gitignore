@@ -1,0 +1,8 @@
+target/
+*.profraw
+.DS_Store
+__pycache__/
+.venv/
+.ruff_cache/
+benchmarks/c_ref
+benchmarks/workload.json

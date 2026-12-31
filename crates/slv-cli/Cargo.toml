@@ -1,0 +1,14 @@
+[package]
+name = "slv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI runner for slv-core stochastic local volatility and exotic derivatives pricing"
+
+[[bin]]
+name = "slv"
+path = "src/main.rs"
+
+[dependencies]
+slv-core = { path = "../slv-core" }

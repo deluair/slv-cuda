@@ -1,0 +1,11 @@
+[package]
+name = "slv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-threaded Pure Rust CPU engine for SSVI, Dupire Local Vol, Heston SLV calibration, 2D ADI FDM PDE, and Correlated Multi-Asset Exotic Monte Carlo with AAD Greeks"
+
+[dependencies]
+
+[dev-dependencies]
