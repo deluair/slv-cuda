@@ -408,7 +408,13 @@ pub fn implied_volatility(
     t: f64,
     opt_type: OptionType,
 ) -> Result<f64, SlvError> {
-    if !price.is_finite() || spot <= 0.0 || strike <= 0.0 || t <= 0.0 {
+    if [price, spot, strike, r, q, t]
+        .iter()
+        .any(|x| !x.is_finite())
+        || spot <= 0.0
+        || strike <= 0.0
+        || t <= 0.0
+    {
         return Err(SlvError::InvalidInput(
             "Invalid inputs to implied_volatility".to_string(),
         ));
@@ -423,7 +429,7 @@ pub fn implied_volatility(
         OptionType::Call => spot * df_q,
         OptionType::Put => strike * df_r,
     };
-    if price < intrinsic - 1e-12 || price > upper + 1e-12 {
+    if price < intrinsic - 1e-12 || price >= upper {
         return Err(SlvError::InvalidInput(format!(
             "Option price {price} outside arbitrage bounds [{intrinsic}, {upper}]"
         )));
@@ -432,7 +438,7 @@ pub fn implied_volatility(
         return Ok(0.0);
     }
 
-    let mut lo = 1e-6;
+    let mut lo = 0.0;
     let mut hi = 6.0;
     while black_scholes_price(spot, strike, r, q, hi, t, opt_type)? < price {
         hi *= 2.0;
@@ -478,13 +484,14 @@ pub fn implied_volatility(
             return Ok(sigma);
         }
     }
-    Ok(0.5 * (lo + hi))
+    Err(SlvError::CalibrationFailed(
+        "IV inversion did not converge".into(),
+    ))
 }
 
 /// Exact analytical continuous single-barrier Black-Scholes option price (Rubinstein-Reiner / Haug).
 ///
-/// `rebate` is paid at hit (for `In`? Actually standard Haug formula pays rebate at expiry for Out, or hit;
-/// here `rebate = 0.0` is supported cleanly, plus standard `rebate` at expiry for Out options).
+/// Cash settles at expiry when an out barrier is hit or an in barrier is missed.
 #[allow(clippy::too_many_arguments)]
 pub fn black_scholes_barrier_price(
     spot: f64,
@@ -498,47 +505,40 @@ pub fn black_scholes_barrier_price(
     kind: BarrierKind,
     rebate: f64,
 ) -> Result<f64, SlvError> {
-    if spot <= 0.0 || strike <= 0.0 || barrier <= 0.0 || vol <= 0.0 || t <= 0.0 {
+    if [spot, strike, barrier, r, q, vol, t, rebate]
+        .iter()
+        .any(|x| !x.is_finite())
+        || spot <= 0.0
+        || strike <= 0.0
+        || barrier <= 0.0
+        || vol <= 0.0
+        || t < 0.0
+        || rebate < 0.0
+    {
         return Err(SlvError::InvalidInput(
-            "Invalid inputs to black_scholes_barrier_price".to_string(),
+            "Invalid inputs to black_scholes_barrier_price".into(),
         ));
     }
-    let phi = match opt_type {
-        OptionType::Call => 1.0,
-        OptionType::Put => -1.0,
+    let hit = if matches!(kind, BarrierKind::DownOut | BarrierKind::DownIn) {
+        spot <= barrier
+    } else {
+        spot >= barrier
     };
-    let eta = match kind {
-        BarrierKind::DownOut | BarrierKind::DownIn => 1.0,
-        BarrierKind::UpOut | BarrierKind::UpIn => -1.0,
-    };
-
-    // Check already knocked-in / knocked-out at t=0
-    let is_down = matches!(kind, BarrierKind::DownOut | BarrierKind::DownIn);
-    if is_down && spot <= barrier {
-        return match kind {
-            BarrierKind::DownOut => Ok(rebate),
-            BarrierKind::DownIn => black_scholes_price(spot, strike, r, q, vol, t, opt_type),
-            _ => unreachable_fallback(rebate),
-        };
-    }
-    if !is_down && spot >= barrier {
-        return match kind {
-            BarrierKind::UpOut => Ok(rebate),
-            BarrierKind::UpIn => black_scholes_price(spot, strike, r, q, vol, t, opt_type),
-            _ => unreachable_fallback(rebate),
-        };
+    if hit || t == 0.0 {
+        if hit == matches!(kind, BarrierKind::DownOut | BarrierKind::UpOut) {
+            return Ok(rebate * (-r * t).exp());
+        }
+        return black_scholes_price(spot, strike, r, q, vol, t, opt_type);
     }
 
     let v2 = vol * vol;
     let s_sqrt_t = vol * t.sqrt();
     let mu = (r - q - 0.5 * v2) / v2;
-    let lambda = (mu * mu + 2.0 * r / v2).sqrt();
 
     let x1 = (spot / strike).ln() / s_sqrt_t + (1.0 + mu) * s_sqrt_t;
     let x2 = (spot / barrier).ln() / s_sqrt_t + (1.0 + mu) * s_sqrt_t;
     let y1 = ((barrier * barrier) / (spot * strike)).ln() / s_sqrt_t + (1.0 + mu) * s_sqrt_t;
     let y2 = (barrier / spot).ln() / s_sqrt_t + (1.0 + mu) * s_sqrt_t;
-    let z = (barrier / spot).ln() / s_sqrt_t + lambda * s_sqrt_t;
 
     let df_r = (-r * t).exp();
     let df_q = (-q * t).exp();
@@ -565,12 +565,7 @@ pub fn black_scholes_barrier_price(
             * df_r
             * (norm_cdf(e * (x2 - s_sqrt_t)) - hs.powf(2.0 * mu) * norm_cdf(e * (y2 - s_sqrt_t)))
     };
-    let f_fn = |e: f64| {
-        let hs = barrier / spot;
-        rebate
-            * (hs.powf(mu + lambda) * norm_cdf(e * z)
-                + hs.powf(mu - lambda) * norm_cdf(e * (z - 2.0 * lambda * s_sqrt_t)))
-    };
+    let f_fn = |e: f64| rebate * df_r - e_fn(e);
 
     let price = match (opt_type, kind) {
         (OptionType::Call, BarrierKind::DownIn) => {
@@ -630,13 +625,8 @@ pub fn black_scholes_barrier_price(
             }
         }
     };
-    let _ = (phi, eta);
-    Ok(price.max(0.0))
-}
 
-#[inline]
-fn unreachable_fallback(v: f64) -> Result<f64, SlvError> {
-    Ok(v)
+    Ok(price.max(0.0))
 }
 
 /// Analytical continuous Double Knock-Out (DKO) Call/Put price via Ikeda-Kunitomo (1992) image series.
@@ -1085,7 +1075,7 @@ impl Xoshiro256PlusPlus {
     }
 }
 
-/// Joe-Kuo Sobol low-discrepancy quasi-Monte Carlo sequence generator (up to 64 dimensions,
+/// Sobol low-discrepancy sequence generator (up to 320 dimensions,
 /// extended dynamically via primitive polynomials for higher path dimensions).
 #[derive(Debug, Clone)]
 pub struct SobolGenerator {
@@ -1098,12 +1088,12 @@ pub struct SobolGenerator {
 impl SobolGenerator {
     /// Construct a `dim`-dimensional Sobol generator.
     pub fn new(dim: usize) -> Result<Self, SlvError> {
-        if dim == 0 {
+        if dim == 0 || dim > 320 {
             return Err(SlvError::InvalidInput(
-                "Sobol dimension must be >= 1".to_string(),
+                "Sobol dimension must be in 1..=320".to_string(),
             ));
         }
-        // Joe & Kuo (2010) direction numbers for first 21 dimensions; higher dimensions generated
+        // Tabulated direction numbers for first 21 dimensions; higher dimensions generated
         // via deterministic primitive LFSR recurrence for long multi-step paths.
         const POLY_PARAMS: [(u32, u32, &[u32]); 20] = [
             (1, 0, &[1]),                        // dim 2
@@ -1281,18 +1271,24 @@ fn is_primitive_gf2(poly: u64, deg: u32) -> bool {
 /// Find the `(idx - 20)`-th distinct primitive polynomial of degree `s in 8..=12` over `GF(2)`.
 fn nth_primitive_poly(idx: usize) -> Result<(u32, u32), SlvError> {
     let target = idx.saturating_sub(20);
-    let mut count = 0usize;
-    for deg in 8..=12_u32 {
-        let max_a = 1u64 << (deg - 1);
-        for a in 0..max_a {
-            let poly = (1u64 << deg) | (a << 1) | 1;
-            if is_primitive_gf2(poly, deg) {
-                if count == target {
-                    return Ok((deg, a as u32));
+    static TABLE: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = Vec::with_capacity(300);
+        for deg in 8..=12_u32 {
+            for a in 0..1u64 << (deg - 1) {
+                let poly = (1u64 << deg) | (a << 1) | 1;
+                if is_primitive_gf2(poly, deg) {
+                    table.push((deg, a as u32));
+                    if table.len() == 300 {
+                        return table;
+                    }
                 }
-                count += 1;
             }
         }
+        table
+    });
+    if let Some(&entry) = table.get(target) {
+        return Ok(entry);
     }
     Err(SlvError::InvalidInput(format!(
         "Sobol dimension exceeds primitive polynomial table capacity (idx={idx})"
@@ -1355,4 +1351,71 @@ where
 #[inline]
 pub fn sqrt2() -> f64 {
     SQRT_2
+}
+
+/// Least squares by column-pivoted Householder QR. The matrix is row-major.
+/// Reject deficient designs instead of selecting an arbitrary null-space component.
+pub fn pivoted_qr(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>, SlvError> {
+    let m = b.len();
+    if n == 0
+        || m < n
+        || m.checked_mul(n) != Some(a.len())
+        || a.iter().chain(&b).any(|x| !x.is_finite())
+    {
+        return Err(SlvError::InvalidInput(
+            "Invalid least squares design".into(),
+        ));
+    }
+    let mut perm: Vec<_> = (0..n).collect();
+    let mut tol = 0.0;
+    for k in 0..n {
+        let mut pivot = k;
+        let mut norm = 0.0;
+        for j in k..n {
+            let d = (k..m).fold(0.0_f64, |d, i| d.hypot(a[i * n + j]));
+            if d > norm {
+                pivot = j;
+                norm = d;
+            }
+        }
+        if k == 0 {
+            tol = f64::EPSILON * m as f64 * norm;
+        }
+        if norm <= tol || !norm.is_finite() {
+            return Err(SlvError::CalibrationFailed(format!(
+                "Rank deficient design at column {k}"
+            )));
+        }
+        for i in 0..m {
+            a.swap(i * n + k, i * n + pivot);
+        }
+        perm.swap(k, pivot);
+        let diag = -norm.copysign(a[k * n + k]);
+        let scale = a[k * n + k] - diag;
+        let tau = -scale / diag;
+        a[k * n + k] = diag;
+        for i in k + 1..m {
+            a[i * n + k] /= scale;
+        }
+        for j in k + 1..n {
+            let dot = tau * (k + 1..m).fold(a[k * n + j], |s, i| s + a[i * n + k] * a[i * n + j]);
+            a[k * n + j] -= dot;
+            for i in k + 1..m {
+                a[i * n + j] -= dot * a[i * n + k];
+            }
+        }
+        let dot = tau * (k + 1..m).fold(b[k], |s, i| s + a[i * n + k] * b[i]);
+        b[k] -= dot;
+        for i in k + 1..m {
+            b[i] -= dot * a[i * n + k];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        x[perm[i]] = (i + 1..n).fold(b[i], |s, j| s - a[i * n + j] * x[perm[j]]) / a[i * n + i];
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(SlvError::NumericalError("Nonfinite QR solution".into()));
+    }
+    Ok(x)
 }

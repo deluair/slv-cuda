@@ -390,6 +390,11 @@ impl LeverageSurface {
     /// Bilinear interpolation of `L(S, t)` with flat boundary clamping.
     #[inline]
     pub fn eval(&self, s: f64, t: f64) -> f64 {
+        self.eval_with_slope(s, t).0
+    }
+
+    #[inline]
+    pub(crate) fn eval_with_slope(&self, s: f64, t: f64) -> (f64, f64) {
         let ns = self.spots.len();
         let nt = self.times.len();
         let s_clamped = s.clamp(self.spots[0], self.spots[ns - 1]);
@@ -440,7 +445,12 @@ impl LeverageSurface {
 
         let v0 = v00 + wx * (v10 - v00);
         let v1 = v01 + wx * (v11 - v01);
-        v0 + wt * (v1 - v0)
+        let slope = if s == s_clamped {
+            ((1.0 - wt) * (v10 - v00) + wt * (v11 - v01)) / ds
+        } else {
+            0.0
+        };
+        (v0 + wt * (v1 - v0), slope)
     }
 }
 
@@ -467,6 +477,25 @@ impl HestonSLVProcess {
             return Err(SlvError::InvalidInput(
                 "SLV mixing factor must lie in [0, 1]".to_string(),
             ));
+        }
+        let ns = leverage.spots.len();
+        let nt = leverage.times.len();
+        if ns < 2
+            || nt < 2
+            || ns.checked_mul(nt) != Some(leverage.values.len())
+            || leverage
+                .spots
+                .iter()
+                .chain(&leverage.values)
+                .any(|x| !x.is_finite() || *x <= 0.0)
+            || leverage.times.iter().any(|x| !x.is_finite() || *x < 0.0)
+            || leverage
+                .spots
+                .windows(2)
+                .chain(leverage.times.windows(2))
+                .any(|w| w[1] <= w[0])
+        {
+            return Err(SlvError::InvalidInput("Invalid leverage grid".into()));
         }
         let mut h = heston;
         h.xi *= mixing;

@@ -1,58 +1,34 @@
-#!/usr/bin/env python3
-"""Deterministic benchmark workload generator for slv-cuda."""
+"""Load verified empirical inputs, retaining contemporaneous basket paths."""
 
-import json
+import hashlib
 from pathlib import Path
 
-WORKLOAD = {
-    "pde": {
-        "spot": 100.0,
-        "strike": 100.0,
-        "r": 0.035,
-        "q": 0.015,
-        "v0": 0.04,
-        "kappa": 2.0,
-        "theta": 0.0484,
-        "xi": 0.245,
-        "rho": -0.60,
-        "expiry": 1.0,
-        "nx": 121,
-        "nv": 51,
-        "nt": 80,
-        "rannacher_steps": 2,
-    },
-    "phoenix": {
-        "n_paths": 32768,
-        "n_steps": 48,
-        "seed": 2026,
-        "r": 0.035,
-        "aad_smooth_eps": 0.005,
-        "obs_times": [0.5, 1.0, 1.5, 2.0],
-        "autocall_level": 1.00,
-        "coupon_barrier": 0.75,
-        "coupon_rate": 0.03,
-        "memory_coupon": True,
-        "knock_in_barrier": 0.65,
-        "put_strike_level": 1.00,
-        "notional": 100.0,
-        "assets": [
-            {"spot": 100.0, "q": 0.015, "v0": 0.040, "kappa": 2.0, "theta": 0.0484, "xi": 0.245, "rho": -0.60},
-            {"spot": 100.0, "q": 0.010, "v0": 0.050, "kappa": 1.8, "theta": 0.0550, "xi": 0.224, "rho": -0.50},
-            {"spot": 100.0, "q": 0.020, "v0": 0.036, "kappa": 2.2, "theta": 0.0420, "xi": 0.196, "rho": -0.55},
-        ],
-        "spot_corr": [
-            [1.00, 0.65, 0.45],
-            [0.65, 1.00, 0.55],
-            [0.45, 0.55, 1.00],
-        ],
-    },
-}
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+CHAIN = ROOT / "data/spx_2013_06_24_chain.csv"
+HISTORY = ROOT / "data/industry.csv"
 
 
-def main() -> None:
-    out = Path(__file__).resolve().parent / "workload.json"
-    out.write_text(json.dumps(WORKLOAD, indent=2) + "\n", encoding="utf-8")
-
-
-if __name__ == "__main__":
-    main()
+def load():
+    manifest = (ROOT / "data/MANIFEST.md").read_text()
+    inputs = {}
+    for path in (CHAIN, HISTORY):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open() as f:
+            cols = len(f.readline().strip().split(","))
+            rows = sum(1 for _ in f)
+        assert f"| {rows} | {cols} | {digest} |" in manifest
+        inputs[path.name] = {"rows": rows, "columns": cols, "sha256": digest}
+    raw = np.loadtxt(HISTORY, delimiter=",", skiprows=1)
+    assert np.all(np.diff(raw[:, 0]) > 0)
+    returns = np.ascontiguousarray(raw[:, 1:])
+    assert np.isfinite(returns).all() and np.all(returns > -1)
+    levels = np.ones((returns.shape[1], len(returns) + 1))
+    np.cumprod(1 + returns.T, axis=1, out=levels[:, 1:])
+    return (
+        inputs,
+        -np.log1p(returns.ravel()),
+        levels,
+        raw[:-251, 0].astype(int) // 10000,
+    )

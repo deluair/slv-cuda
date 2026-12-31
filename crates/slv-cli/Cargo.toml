@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 slv-core = { path = "../slv-core" }
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }

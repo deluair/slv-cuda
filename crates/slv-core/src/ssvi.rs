@@ -1,8 +1,8 @@
-//! Arbitrage-free SSVI / eSSVI implied volatility surface (Gatheral & Jacquier 2014)
+//! Arbitrage-free SSVI implied volatility surface (Gatheral & Jacquier 2014)
 //! and exact Dupire (1994) local volatility surface extraction (`LocalVolSurface`).
 
 use crate::error::SlvError;
-use crate::math::{solve_linear_system, CubicSpline1D};
+use crate::math::{pivoted_qr, CubicSpline1D};
 
 /// Market implied volatility quote for surface calibration.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,7 +15,7 @@ pub struct IvQuote {
     pub implied_vol: f64,
 }
 
-/// Arbitrage diagnostics report for a calibrated SSVI / eSSVI surface.
+/// Arbitrage diagnostics report for a calibrated SSVI surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArbitrageReport {
     /// Minimum Durrleman density function `g(k, t)` across tested grid (`>= 0` means butterfly-free).
@@ -134,70 +134,47 @@ impl SsviSurface {
         self.spot * ((self.r - self.q) * t).exp()
     }
 
-    /// Smooth C1 piecewise-linear/monotone interpolation of `theta(t)` and `dtheta/dt`
-    /// using PCHIP-like harmonic slopes or smooth C1 cubic Hermite through `(0, 0)` and `(T_i, theta_i)`.
+    /// Monotone C1 interpolation of `theta(t)` and `dtheta/dt`
+    /// using harmonic slopes and cubic Hermite interpolation through `(0, 0)` and `(T_i, theta_i)`.
     pub fn theta_and_deriv(&self, t: f64) -> (f64, f64) {
-        let t_clamped = t.max(1e-7);
+        let t_clamped = t.max(0.0);
         let n = self.expiries.len();
-        // Build knot points including (0, 0)
-        if t_clamped <= self.expiries[0] {
-            let slope = self.thetas[0] / self.expiries[0];
-            return (slope * t_clamped, slope);
-        }
-        if t_clamped >= self.expiries[n - 1] {
-            let slope = if n >= 2 {
-                (self.thetas[n - 1] - self.thetas[n - 2])
-                    / (self.expiries[n - 1] - self.expiries[n - 2])
-            } else {
+        let secant = |j: usize| {
+            if j == 0 {
                 self.thetas[0] / self.expiries[0]
-            };
-            let dt = t_clamped - self.expiries[n - 1];
-            return (self.thetas[n - 1] + slope * dt, slope);
-        }
-        // Locate segment [i, i+1] and use Fritsch-Carlson monotone cubic Hermite interpolation
-        // so theta(t) is C1 smooth and strictly increasing everywhere.
-        let mut idx = 0usize;
-        for i in 0..(n - 1) {
-            if t_clamped >= self.expiries[i] && t_clamped <= self.expiries[i + 1] {
-                idx = i;
-                break;
-            }
-        }
-        let secants: Vec<f64> = (0..n)
-            .map(|i| {
-                if i == 0 {
-                    self.thetas[0] / self.expiries[0]
-                } else {
-                    (self.thetas[i] - self.thetas[i - 1])
-                        / (self.expiries[i] - self.expiries[i - 1])
-                }
-            })
-            .collect();
-
-        let slope_at = |k: usize| -> f64 {
-            if k == 0 {
-                0.5 * (secants[0] + secants[1])
-            } else if k == n - 1 {
-                secants[n - 1]
             } else {
-                let d0 = secants[k];
-                let d1 = secants[k + 1];
-                if d0 * d1 <= 0.0 {
-                    0.0
-                } else {
-                    2.0 * d0 * d1 / (d0 + d1)
-                }
+                (self.thetas[j] - self.thetas[j - 1]) / (self.expiries[j] - self.expiries[j - 1])
             }
         };
-
-        let t0 = self.expiries[idx];
-        let t1 = self.expiries[idx + 1];
-        let h = t1 - t0;
+        let slope = |j: usize| {
+            if j + 1 == n {
+                secant(j)
+            } else {
+                2.0 / (1.0 / secant(j) + 1.0 / secant(j + 1))
+            }
+        };
+        if t_clamped >= self.expiries[n - 1] {
+            let d = secant(n - 1);
+            return (
+                self.thetas[n - 1] + d * (t_clamped - self.expiries[n - 1]),
+                d,
+            );
+        }
+        let right = self.expiries.partition_point(|x| *x < t_clamped);
+        let (t0, y0, d0) = if right == 0 {
+            (0.0, 0.0, secant(0))
+        } else {
+            (
+                self.expiries[right - 1],
+                self.thetas[right - 1],
+                slope(right - 1),
+            )
+        };
+        let h = self.expiries[right] - t0;
         let u = (t_clamped - t0) / h;
-        let y0 = self.thetas[idx];
-        let y1 = self.thetas[idx + 1];
-        let m0 = slope_at(idx) * h;
-        let m1 = slope_at(idx + 1) * h;
+        let y1 = self.thetas[right];
+        let m0 = d0 * h;
+        let m1 = slope(right) * h;
 
         let u2 = u * u;
         let u3 = u2 * u;
@@ -212,13 +189,13 @@ impl SsviSurface {
         let dh01 = -6.0 * u2 + 6.0 * u;
         let dh11 = 3.0 * u2 - 2.0 * u;
         let dtheta_dt = (dh00 * y0 + dh10 * m0 + dh01 * y1 + dh11 * m1) / h;
-        (theta.max(1e-10), dtheta_dt.max(1e-10))
+        (theta, dtheta_dt)
     }
 
     /// Power-law `phi(theta) = eta * theta^(-gamma) * (1 + theta)^(gamma - 1)` and `d(phi)/d(theta)`.
     #[inline]
     pub fn phi_and_deriv(&self, theta: f64) -> (f64, f64) {
-        let th = theta.max(1e-10);
+        let th = theta;
         let one_plus = 1.0 + th;
         let phi = self.eta * th.powf(-self.gamma) * one_plus.powf(self.gamma - 1.0);
         let dphi_dtheta = phi * (-self.gamma / th + (self.gamma - 1.0) / one_plus);
@@ -229,7 +206,7 @@ impl SsviSurface {
     pub fn total_variance_and_derivs(&self, strike: f64, t: f64) -> (f64, f64, f64, f64) {
         let (theta, dtheta_dt) = self.theta_and_deriv(t);
         let (phi, dphi_dtheta) = self.phi_and_deriv(theta);
-        let fwd = self.forward(t.max(1e-7));
+        let fwd = self.forward(t);
         let k = (strike / fwd).ln();
 
         let p = phi * k + self.rho;
@@ -247,7 +224,7 @@ impl SsviSurface {
         // is simply dw/dt|_k = dw/dtheta * dtheta/dt! (Gatheral 2006 / Gatheral-Jacquier 2014 eq. 2.1).
         let dw_dt_fixed_k = dw_dtheta_k * dtheta_dt;
 
-        (w.max(1e-10), dw_dk, d2w_dk2, dw_dt_fixed_k)
+        (w, dw_dk, d2w_dk2, dw_dt_fixed_k)
     }
 
     /// Black-Scholes implied volatility `sigma_imp(K, t)` from the SSVI surface.
@@ -269,20 +246,19 @@ impl SsviSurface {
                 "local_vol requires positive finite strike and t".to_string(),
             ));
         }
-        let t_eff = t.max(1e-5);
-        let fwd = self.forward(t_eff);
+        let fwd = self.forward(t);
         let k = (strike / fwd).ln();
-        let (w, dw_dk, d2w_dk2, dw_dt) = self.total_variance_and_derivs(strike, t_eff);
+        let (w, dw_dk, d2w_dk2, dw_dt) = self.total_variance_and_derivs(strike, t);
 
         let term1 = 1.0 - (k * dw_dk) / (2.0 * w);
         let g = term1 * term1 - 0.25 * dw_dk * dw_dk * (1.0 / w + 0.25) + 0.5 * d2w_dk2;
 
-        if g <= 1e-8 || dw_dt <= 0.0 {
+        if !g.is_finite() || g <= 0.0 || dw_dt <= 0.0 || !(dw_dt / g).is_finite() {
             return Err(SlvError::NumericalError(format!(
                 "Dupire local variance invalid at K={strike}, t={t}: g={g}, dw_dt={dw_dt}"
             )));
         }
-        let local_var = (dw_dt / g).clamp(1e-6, 9.0);
+        let local_var = dw_dt / g;
         Ok(local_var.sqrt())
     }
 
@@ -299,8 +275,7 @@ impl SsviSurface {
         let nk = 81usize;
 
         for it in 0..nt {
-            let t = 0.02 + (t_max - 0.02) * (it as f64) / ((nt - 1) as f64);
-            let t = t.max(1e-3);
+            let t = t_max * (it + 1) as f64 / nt as f64;
             let (theta, _) = self.theta_and_deriv(t);
             let (phi, _) = self.phi_and_deriv(theta);
             let c1 = theta * phi * (1.0 + self.rho.abs());
@@ -315,11 +290,23 @@ impl SsviSurface {
                 let (w, dw_dk, d2w_dk2, dw_dt) = self.total_variance_and_derivs(strike, t);
                 let term1 = 1.0 - (k * dw_dk) / (2.0 * w);
                 let g = term1 * term1 - 0.25 * dw_dk * dw_dk * (1.0 / w + 0.25) + 0.5 * d2w_dk2;
+                if !g.is_finite() || !dw_dt.is_finite() {
+                    min_g = f64::NEG_INFINITY;
+                }
                 min_g = min_g.min(g);
                 min_dw_dt = min_dw_dt.min(dw_dt);
             }
         }
 
+        // Supremum of theta*phi^2 occurs at theta=1-2*gamma (limit at zero for gamma=1/2).
+        let x = 1.0 - 2.0 * self.gamma;
+        let scale = if x == 0.0 {
+            1.0
+        } else {
+            x.powf(x) / (1.0 + x).powf(1.0 + x)
+        };
+        max_c1 = max_c1.max(self.eta * (1.0 + self.rho.abs()));
+        max_c2 = max_c2.max(self.eta * self.eta * (1.0 + self.rho.abs()) * scale);
         let is_arbitrage_free =
             min_g >= -1e-9 && min_dw_dt >= -1e-9 && max_c1 < 4.0 && max_c2 <= 4.0 + 1e-9;
 
@@ -357,31 +344,37 @@ impl SsviSurface {
         }
 
         // Group unique sorted expiries and compute initial ATM total variance per expiry
-        let mut expiries: Vec<f64> = Vec::new();
-        for qt in quotes {
-            if !expiries.iter().any(|&t| (t - qt.expiry).abs() < 1e-9) {
-                expiries.push(qt.expiry);
-            }
-        }
+        let mut expiries: Vec<_> = quotes.iter().map(|qt| qt.expiry).collect();
         expiries.sort_by(f64::total_cmp);
+        expiries.dedup();
         let n_exp = expiries.len();
 
+        let mut points = Vec::with_capacity(quotes.len());
+        for qt in quotes {
+            let ei = expiries.partition_point(|t| *t < qt.expiry);
+            let k = (qt.strike / spot).ln() - (r - q) * qt.expiry;
+            points.push((ei, k));
+        }
+        let mut unique = points.clone();
+        unique.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        unique.dedup();
+        let free_gamma = n_exp > 1;
+        let dim = n_exp + 2 + usize::from(free_gamma);
+        if unique.len() < dim {
+            return Err(SlvError::CalibrationFailed(
+                "Insufficient distinct expiry-strike pairs".into(),
+            ));
+        }
         let mut init_thetas = vec![0.0; n_exp];
-        for (ei, &t) in expiries.iter().enumerate() {
-            let fwd = spot * ((r - q) * t).exp();
-            // Find closest-to-ATM quote for expiry t
-            let mut best_dist = f64::INFINITY;
-            let mut best_iv = 0.2;
-            for qt in quotes {
-                if (qt.expiry - t).abs() < 1e-9 {
-                    let dist = (qt.strike / fwd).ln().abs();
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best_iv = qt.implied_vol;
-                    }
-                }
+        let mut distance = vec![f64::INFINITY; n_exp];
+        for (&(i, k), qt) in points.iter().zip(quotes) {
+            if !k.is_finite() {
+                return Err(SlvError::InvalidInput("Nonfinite log-moneyness".into()));
             }
-            init_thetas[ei] = best_iv * best_iv * t;
+            if k.abs() < distance[i] {
+                distance[i] = k.abs();
+                init_thetas[i] = qt.implied_vol * qt.implied_vol * qt.expiry;
+            }
         }
         // Enforce strictly increasing initial thetas
         for ei in 1..n_exp {
@@ -390,134 +383,132 @@ impl SsviSurface {
             }
         }
 
-        // Parameterization in unconstrained vector `u` of length `3 + n_exp`:
-        // u[0] -> rho = 0.96 * tanh(u[0])
-        // u[1] -> gamma = 0.02 + 0.47 / (1 + exp(-u[1]))  in (0.02, 0.49)
-        // u[2] -> eta_frac = 1 / (1 + exp(-u[2])) -> eta = (1.95 / (1 + |rho|)) * eta_frac
-        //   (guarantees Gatheral butterfly condition eta * (1 + |rho|) < 2!)
-        // u[3..3+n_exp] -> delta_theta_i = exp(u[3+i]) so theta_i = sum_{j<=i} delta_theta_j > 0
-        //   (guarantees strictly increasing ATM total variance theta_i -> calendar no-arbitrage!)
-        let dim = 3 + n_exp;
+        // One expiry identifies phi but cannot separately identify eta and gamma.
+        // Fit rho, eta, optional gamma and positive forward variance increments.
+        let offset = dim - n_exp;
         let mut u = vec![0.0; dim];
         u[0] = -0.35; // mild negative equity skew seed
-        u[1] = 0.0; // gamma ~ 0.255
-        u[2] = 0.0; // eta ~ half max bound
-        u[3] = init_thetas[0].max(1e-5).ln();
+        u[offset] = init_thetas[0].max(1e-5).ln();
         for ei in 1..n_exp {
             let dth = (init_thetas[ei] - init_thetas[ei - 1]).max(1e-5);
-            u[3 + ei] = dth.ln();
+            u[offset + ei] = dth.ln();
         }
 
         let decode = |params: &[f64]| -> (f64, f64, f64, Vec<f64>) {
             let rho = 0.96 * params[0].clamp(-8.0, 8.0).tanh();
-            let gamma = 0.02 + 0.47 / (1.0 + (-params[1].clamp(-8.0, 8.0)).exp());
+            let gamma = if free_gamma {
+                0.02 + 0.47 / (1.0 + (-params[2].clamp(-8.0, 8.0)).exp())
+            } else {
+                0.5
+            };
             let max_eta = 1.95 / (1.0 + rho.abs());
-            let eta = 0.05 + (max_eta - 0.05) / (1.0 + (-params[2].clamp(-8.0, 8.0)).exp());
+            let eta = 0.05 + (max_eta - 0.05) / (1.0 + (-params[1].clamp(-8.0, 8.0)).exp());
             let mut thetas = Vec::with_capacity(n_exp);
             let mut acc = 0.0;
             for ei in 0..n_exp {
-                acc += params[3 + ei].clamp(-14.0, 4.0).exp();
+                acc += params[offset + ei].clamp(-14.0, 4.0).exp();
                 thetas.push(acc);
             }
             (rho, eta, gamma, thetas)
         };
 
-        let eval_residuals = |params: &[f64]| -> Vec<f64> {
+        // Differentiate the constrained parameters, including the rho-dependent
+        // upper bound on eta. Each quote depends only on increments through its expiry.
+        let evaluate = |params: &[f64], res: &mut [f64], mut jac: Option<&mut [f64]>| {
             let (rho, eta, gamma, thetas) = decode(params);
-            let mut res = Vec::with_capacity(quotes.len());
-            for qt in quotes {
-                let mut ei = 0usize;
-                for (j, &ej) in expiries.iter().enumerate() {
-                    if (qt.expiry - ej).abs() < 1e-9 {
-                        ei = j;
-                        break;
+            let eta_cap = 1.95 / (1.0 + rho.abs());
+            let frac = (eta - 0.05) / (eta_cap - 0.05);
+            let deta_drho = -rho.signum() * frac * eta_cap / (1.0 + rho.abs());
+            let deta = (eta - 0.05) * (1.0 - frac);
+            let drho = 0.96 * (1.0 - (rho / 0.96).powi(2));
+            let dgamma = (gamma - 0.02) * (0.49 - gamma) / 0.47;
+            let phis: Vec<_> = thetas
+                .iter()
+                .map(|th| eta * th.powf(-gamma) * (1.0 + th).powf(gamma - 1.0))
+                .collect();
+            for (i, (qt, &(ei, k))) in quotes.iter().zip(&points).enumerate() {
+                let theta = thetas[ei];
+                let phi = phis[ei];
+                let z = phi * k;
+                let root = ((z + rho).powi(2) + 1.0 - rho * rho).sqrt();
+                let base = 0.5 * (1.0 + rho * z + root);
+                let iv = (theta * base / qt.expiry).sqrt();
+                res[i] = iv - qt.implied_vol;
+                if let Some(matrix) = jac.as_deref_mut() {
+                    let row = &mut matrix[i * dim..(i + 1) * dim];
+                    let scale = 0.5 / (iv * qt.expiry);
+                    let log_phi = scale * 0.5 * theta * z * (rho + (z + rho) / root);
+                    let iv_rho = scale * 0.5 * theta * z * (1.0 + 1.0 / root);
+                    row[0] = (iv_rho + log_phi * deta_drho / eta) * drho;
+                    row[1] = log_phi * deta / eta;
+                    if free_gamma {
+                        row[2] = log_phi * ((1.0 + theta) / theta).ln() * dgamma;
+                    }
+                    let iv_theta =
+                        scale * base + log_phi * (-gamma / theta + (gamma - 1.0) / (1.0 + theta));
+                    for j in 0..=ei {
+                        let increment = if j == 0 {
+                            thetas[0]
+                        } else {
+                            thetas[j] - thetas[j - 1]
+                        };
+                        row[offset + j] = iv_theta * increment;
                     }
                 }
-                let theta = thetas[ei];
-                let phi = eta * theta.powf(-gamma) * (1.0 + theta).powf(gamma - 1.0);
-                let fwd = spot * ((r - q) * qt.expiry).exp();
-                let k = (qt.strike / fwd).ln();
-                let p = phi * k + rho;
-                let w_model =
-                    0.5 * theta * (1.0 + rho * phi * k + (p * p + (1.0 - rho * rho)).sqrt());
-                let iv_model = (w_model / qt.expiry).max(1e-10).sqrt();
-                res.push(iv_model - qt.implied_vol);
             }
-            res
+            0.5 * res.iter().map(|v| v * v).sum::<f64>()
         };
-
-        let loss_of = |rvec: &[f64]| -> f64 { 0.5 * rvec.iter().map(|x| x * x).sum::<f64>() };
-
-        let mut res = eval_residuals(&u);
-        let mut loss = loss_of(&res);
-        let mut lambda = 1e-3;
-        let n_res = res.len();
-
-        for _iter in 0..80 {
+        let n_res = quotes.len();
+        let mut res = vec![0.0; n_res];
+        let mut trial = u.clone();
+        let mut lambda = 1e-3_f64;
+        let mut converged = false;
+        for _ in 0..80 {
+            let mut jac = vec![0.0; (n_res + dim) * dim];
+            let loss = evaluate(&u, &mut res, Some(&mut jac));
             if loss < 1e-14 {
+                converged = true;
                 break;
             }
-            // Numerical Jacobian J (n_res x dim)
-            let mut jac = vec![0.0; n_res * dim];
+            // Augment the Jacobian with diagonal damping, avoiding J^T J.
+            let mut rhs: Vec<_> = res.iter().map(|x| -x).collect();
+            rhs.resize(n_res + dim, 0.0);
             for j in 0..dim {
-                let eps = 1e-6 * (1.0 + u[j].abs());
-                let mut u_p = u.clone();
-                u_p[j] += eps;
-                let r_p = eval_residuals(&u_p);
-                for i in 0..n_res {
-                    jac[i * dim + j] = (r_p[i] - res[i]) / eps;
-                }
+                let norm2 = (0..n_res).map(|i| jac[i * dim + j].powi(2)).sum::<f64>();
+                jac[(n_res + j) * dim + j] = (lambda * norm2.max(1e-8)).sqrt();
             }
-
-            // Normal equations (J^T J + lambda * diag) delta = -J^T r
-            let mut h = vec![0.0; dim * dim];
-            let mut g = vec![0.0; dim];
+            let delta = pivoted_qr(jac, rhs, dim)?;
             for j in 0..dim {
-                let mut gj = 0.0;
-                for i in 0..n_res {
-                    gj += jac[i * dim + j] * res[i];
-                }
-                g[j] = -gj;
-                for k in 0..=j {
-                    let mut hjk = 0.0;
-                    for i in 0..n_res {
-                        hjk += jac[i * dim + j] * jac[i * dim + k];
-                    }
-                    h[j * dim + k] = hjk;
-                    h[k * dim + j] = hjk;
-                }
+                let (lo, hi) = if j < offset {
+                    (-8.0, 8.0)
+                } else {
+                    (-14.0, 4.0)
+                };
+                trial[j] = (u[j] + delta[j].clamp(-1.5, 1.5)).clamp(lo, hi);
             }
-            for j in 0..dim {
-                let diag = h[j * dim + j].max(1e-8);
-                h[j * dim + j] += lambda * diag;
-            }
-
-            if let Ok(delta) = solve_linear_system(&h, &g, dim) {
-                let step_norm = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if step_norm < 1e-10 {
+            let next = evaluate(&trial, &mut res, None);
+            if next <= loss {
+                u.copy_from_slice(&trial);
+                if loss - next <= 1e-12 * loss {
+                    converged = true;
                     break;
                 }
-                let mut u_try = vec![0.0; dim];
-                for j in 0..dim {
-                    u_try[j] = u[j] + delta[j].clamp(-1.5, 1.5);
-                }
-                let r_try = eval_residuals(&u_try);
-                let l_try = loss_of(&r_try);
-                if l_try < loss {
-                    u = u_try;
-                    res = r_try;
-                    loss = l_try;
-                    lambda = (lambda * 0.3).max(1e-9);
-                } else {
-                    lambda = (lambda * 5.0).min(1e6);
-                }
+                lambda = (lambda * 0.3).max(1e-9);
             } else {
-                lambda = (lambda * 10.0).min(1e6);
+                lambda = (lambda * 5.0).min(1e6);
             }
         }
-
+        if !converged || res.iter().any(|x| !x.is_finite()) {
+            return Err(SlvError::CalibrationFailed(
+                "SSVI iteration limit reached".into(),
+            ));
+        }
         let (rho, eta, gamma, thetas) = decode(&u);
-        Self::new(spot, r, q, rho, eta, gamma, expiries, thetas)
+        let surface = Self::new(spot, r, q, rho, eta, gamma, expiries, thetas)?;
+        if !surface.check_arbitrage().is_arbitrage_free {
+            return Err(SlvError::CalibrationFailed("Invalid SSVI fit".into()));
+        }
+        Ok(surface)
     }
 }
 
@@ -551,7 +542,10 @@ impl LocalVolSurface {
         s_max_ratio: f64,
         t_max: f64,
     ) -> Result<Self, SlvError> {
-        if n_spots < 4
+        if [s_min_ratio, s_max_ratio, t_max]
+            .iter()
+            .any(|x| !x.is_finite())
+            || n_spots < 4
             || n_times < 2
             || s_min_ratio <= 0.0
             || s_max_ratio <= s_min_ratio
@@ -604,7 +598,17 @@ impl LocalVolSurface {
     ) -> Result<Self, SlvError> {
         let ns = strikes.len();
         let nt = expiries.len();
-        if ns < 4 || nt < 2 || iv_matrix.len() != ns * nt || spot <= 0.0 {
+        if [spot, r, q].iter().any(|x| !x.is_finite())
+            || strikes
+                .iter()
+                .chain(expiries)
+                .chain(iv_matrix)
+                .any(|x| !x.is_finite() || *x <= 0.0)
+            || ns < 4
+            || nt < 2
+            || iv_matrix.len() != ns * nt
+            || spot <= 0.0
+        {
             return Err(SlvError::InvalidInput(
                 "from_implied_vol_grid requires >= 4 strikes, >= 2 expiries, matching matrix"
                     .to_string(),
@@ -649,8 +653,11 @@ impl LocalVolSurface {
                 } else if j == nt - 1 {
                     (w - splines[nt - 2].eval(ln_k)) / (t - expiries[nt - 2])
                 } else {
-                    (splines[j + 1].eval(ln_k) - splines[j - 1].eval(ln_k))
-                        / (expiries[j + 1] - expiries[j - 1])
+                    let left = t - expiries[j - 1];
+                    let right = expiries[j + 1] - t;
+                    let prev = (w - splines[j - 1].eval(ln_k)) / left;
+                    let next = (splines[j + 1].eval(ln_k) - w) / right;
+                    (right * prev + left * next) / (left + right)
                 };
 
                 // Convert derivatives from ln(K) to log-moneyness k = ln(K/F_t):
@@ -658,12 +665,16 @@ impl LocalVolSurface {
                 // dw/dk = dw/dlnK, d2w/dk2 = d2w/dlnK2, and dw/dt|_k = dw/dt|_K + (r - q) * dw/dlnK
                 let fwd = spot * ((r - q) * t).exp();
                 let moneyness_k = (k_val / fwd).ln();
-                let dw_dt_k = (dw_dt + (r - q) * dw_dlnk).max(1e-7);
-                let term1 = 1.0 - (moneyness_k * dw_dlnk) / (2.0 * w.max(1e-9));
-                let g = (term1 * term1 - 0.25 * dw_dlnk * dw_dlnk * (1.0 / w.max(1e-9) + 0.25)
-                    + 0.5 * d2w_dlnk2)
-                    .max(1e-5);
-                local_vols[j * ns + i] = (dw_dt_k / g).clamp(1e-6, 9.0).sqrt();
+                let dw_dt_k = dw_dt + (r - q) * dw_dlnk;
+                let term1 = 1.0 - moneyness_k * dw_dlnk / (2.0 * w);
+                let g =
+                    term1 * term1 - 0.25 * dw_dlnk * dw_dlnk * (1.0 / w + 0.25) + 0.5 * d2w_dlnk2;
+                if g <= 0.0 || dw_dt_k <= 0.0 || !g.is_finite() || !(dw_dt_k / g).is_finite() {
+                    return Err(SlvError::NumericalError(format!(
+                        "Invalid Dupire density or calendar slope at K={k_val}, t={t}"
+                    )));
+                }
+                local_vols[j * ns + i] = (dw_dt_k / g).sqrt();
             }
         }
         Ok(Self {
@@ -678,7 +689,11 @@ impl LocalVolSurface {
 
     /// Construct a flat local volatility surface (used for Black-Scholes analytical parity checks).
     pub fn constant(spot: f64, r: f64, q: f64, vol: f64, t_max: f64) -> Result<Self, SlvError> {
-        if spot <= 0.0 || vol <= 0.0 || t_max <= 0.0 {
+        if [spot, r, q, vol, t_max].iter().any(|x| !x.is_finite())
+            || spot <= 0.0
+            || vol <= 0.0
+            || t_max <= 0.0
+        {
             return Err(SlvError::InvalidInput(
                 "Constant LocalVolSurface requires positive spot, vol, t_max".to_string(),
             ));

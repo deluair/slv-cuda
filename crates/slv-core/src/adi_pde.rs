@@ -11,7 +11,7 @@ use crate::math::{thomas_solve_inplace, BarrierKind, CubicSpline1D, OptionType};
 pub enum AdiScheme {
     /// Craig-Sneyd (1988) ADI scheme (`theta = 0.5`).
     CraigSneyd,
-    /// Modified Craig-Sneyd (In 't Hout & Welfert 2009) (`theta = 0.5`).
+    /// Modified Craig-Sneyd (In 't Hout & Welfert 2009) (`theta = 1/3`).
     ModifiedCraigSneyd,
     /// Hundsdorfer-Verwer (2003) ADI scheme (`theta = 0.5 + sqrt(3)/6`).
     HundsdorferVerwer,
@@ -105,15 +105,58 @@ impl FdHestonLocalVolEngine {
                 "FdGridConfig requires nx >= 21, nv >= 15, nt >= 8".to_string(),
             ));
         }
-        if expiry == 0.0 {
-            let s0 = process.heston.spot;
-            let intrinsic = match opt_type {
-                OptionType::Call => (s0 - strike).max(0.0),
-                OptionType::Put => (strike - s0).max(0.0),
-            };
+        let s0 = process.heston.spot;
+        let cash = match payoff_kind {
+            PdePayoffKind::SingleBarrier {
+                kind,
+                barrier,
+                rebate,
+            } => {
+                if !barrier.is_finite() || barrier <= 0.0 || !rebate.is_finite() || rebate < 0.0 {
+                    return Err(SlvError::InvalidInput("Invalid barrier or rebate".into()));
+                }
+                let hit = if matches!(kind, BarrierKind::DownIn | BarrierKind::DownOut) {
+                    s0 <= barrier
+                } else {
+                    s0 >= barrier
+                };
+                let out = matches!(kind, BarrierKind::DownOut | BarrierKind::UpOut);
+                ((out && hit) || (!out && !hit && expiry == 0.0)).then_some(rebate)
+            }
+            PdePayoffKind::DoubleBarrierOut {
+                lower_barrier,
+                upper_barrier,
+            } => {
+                if !lower_barrier.is_finite()
+                    || !upper_barrier.is_finite()
+                    || lower_barrier <= 0.0
+                    || upper_barrier <= lower_barrier
+                {
+                    return Err(SlvError::InvalidInput(
+                        "DoubleBarrierOut requires 0 < L < U".into(),
+                    ));
+                }
+                (s0 <= lower_barrier || s0 >= upper_barrier).then_some(0.0)
+            }
+            _ => None,
+        };
+        if let Some(amount) = cash {
             return Ok(PdePriceResult {
-                price: intrinsic,
+                price: amount * (-process.heston.r * expiry).exp(),
                 delta: 0.0,
+                gamma: 0.0,
+                d_v0: 0.0,
+            });
+        }
+        if expiry == 0.0 {
+            let sign = match opt_type {
+                OptionType::Call => 1.0,
+                OptionType::Put => -1.0,
+            };
+            let price = (sign * (s0 - strike)).max(0.0);
+            return Ok(PdePriceResult {
+                price,
+                delta: if price > 0.0 { sign } else { 0.0 },
                 gamma: 0.0,
                 d_v0: 0.0,
             });
@@ -126,12 +169,6 @@ impl FdHestonLocalVolEngine {
             rebate,
         } = payoff_kind
         {
-            if barrier <= 0.0 || !barrier.is_finite() || !rebate.is_finite() || rebate < 0.0 {
-                return Err(SlvError::InvalidInput(
-                    "Invalid barrier or rebate for SingleBarrier".to_string(),
-                ));
-            }
-            let s0 = process.heston.spot;
             let already_in = match payoff_kind {
                 PdePayoffKind::SingleBarrier {
                     kind: BarrierKind::DownIn,
@@ -224,69 +261,6 @@ impl FdHestonLocalVolEngine {
     ) -> Result<PdePriceResult, SlvError> {
         let h = &process.heston;
         let s0 = h.spot;
-
-        // Check immediate barrier breach for Knock-Out / Double-Out
-        match payoff_kind {
-            PdePayoffKind::SingleBarrier {
-                kind: BarrierKind::DownOut,
-                barrier,
-                rebate,
-            } => {
-                if barrier <= 0.0 || !barrier.is_finite() || rebate < 0.0 {
-                    return Err(SlvError::InvalidInput(
-                        "Invalid DownOut barrier".to_string(),
-                    ));
-                }
-                if s0 <= barrier {
-                    return Ok(PdePriceResult {
-                        price: rebate,
-                        delta: 0.0,
-                        gamma: 0.0,
-                        d_v0: 0.0,
-                    });
-                }
-            }
-            PdePayoffKind::SingleBarrier {
-                kind: BarrierKind::UpOut,
-                barrier,
-                rebate,
-            } => {
-                if barrier <= 0.0 || !barrier.is_finite() || rebate < 0.0 {
-                    return Err(SlvError::InvalidInput("Invalid UpOut barrier".to_string()));
-                }
-                if s0 >= barrier {
-                    return Ok(PdePriceResult {
-                        price: rebate,
-                        delta: 0.0,
-                        gamma: 0.0,
-                        d_v0: 0.0,
-                    });
-                }
-            }
-            PdePayoffKind::DoubleBarrierOut {
-                lower_barrier,
-                upper_barrier,
-            } => {
-                if lower_barrier <= 0.0
-                    || upper_barrier <= lower_barrier
-                    || !lower_barrier.is_finite()
-                    || !upper_barrier.is_finite()
-                {
-                    return Err(SlvError::InvalidInput(
-                        "DoubleBarrierOut requires 0 < L < U".to_string(),
-                    ));
-                }
-                if s0 <= lower_barrier || s0 >= upper_barrier {
-                    return Ok(PdePriceResult {
-                        price: 0.0,
-                        delta: 0.0,
-                        gamma: 0.0,
-                        d_v0: 0.0,
-                    });
-                }
-            }
-            _ => {}
-        }
 
         // Build non-uniform clustered x = ln(S) grid
         let x0 = s0.ln();
@@ -416,7 +390,8 @@ impl FdHestonLocalVolEngine {
         }
 
         let theta_adi = match cfg.scheme {
-            AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => 0.5,
+            AdiScheme::CraigSneyd => 0.5,
+            AdiScheme::ModifiedCraigSneyd => 1.0 / 3.0,
             AdiScheme::HundsdorferVerwer => 0.5 + 3.0_f64.sqrt() / 6.0,
         };
 
@@ -431,6 +406,7 @@ impl FdHestonLocalVolEngine {
         let mut a0_y2 = vec![0.0; n_tot];
         let mut a1_y2 = vec![0.0; n_tot];
         let mut a2_y2 = vec![0.0; n_tot];
+        let mut rhs_x = vec![0.0; n_tot];
         let mut u_next = vec![0.0; n_tot];
 
         let mut tri_a = vec![0.0; nx.max(nv)];
@@ -566,7 +542,7 @@ impl FdHestonLocalVolEngine {
                 }
 
                 // Sweep 1 in x: (I - theta * dt * A1(t_next)) Y1 = Y0 - theta * dt * A1(t_curr) U
-                let mut rhs_x = vec![0.0; n_tot];
+
                 for idx in 0..n_tot {
                     rhs_x[idx] = y0[idx] - theta_adi * dt * a1_u[idx];
                 }
@@ -1225,6 +1201,26 @@ fn solve_v_implicit(
     tri_dp: &mut [f64],
 ) -> Result<(), SlvError> {
     let xi2 = xi * xi;
+    for j in 0..nv {
+        let sv = vs[j];
+        let vj = v_grid[j];
+        if j == 0 {
+            let b0 = kappa * theta;
+            tri_a[0] = 0.0;
+            tri_b[0] = 1.0 - alpha_dt * (b0 * sv.d1_0 - 0.5 * r);
+            tri_c[0] = -alpha_dt * (b0 * sv.d1_p);
+        } else if j == nv - 1 {
+            tri_a[j] = 0.0;
+            tri_b[j] = 1.0 + alpha_dt * 0.5 * r;
+            tri_c[j] = 0.0;
+        } else {
+            let a = 0.5 * xi2 * vj;
+            let b = kappa * (theta - vj);
+            tri_a[j] = -alpha_dt * (a * sv.d2_m + b * sv.d1_m);
+            tri_b[j] = 1.0 - alpha_dt * (a * sv.d2_0 + b * sv.d1_0 - 0.5 * r);
+            tri_c[j] = -alpha_dt * (a * sv.d2_p + b * sv.d1_p);
+        }
+    }
     for i in 0..nx {
         if (i == 0 && dirichlet_lo) || (i == nx - 1 && dirichlet_hi) {
             for j in 0..nv {
@@ -1232,29 +1228,7 @@ fn solve_v_implicit(
             }
             continue;
         }
-        for j in 0..nv {
-            let sv = vs[j];
-            let vj = v_grid[j];
-            if j == 0 {
-                let b0 = kappa * theta;
-                tri_a[0] = 0.0;
-                tri_b[0] = 1.0 - alpha_dt * (b0 * sv.d1_0 - 0.5 * r);
-                tri_c[0] = -alpha_dt * (b0 * sv.d1_p);
-                tri_r[0] = rhs[i * nv];
-            } else if j == nv - 1 {
-                tri_a[j] = 0.0;
-                tri_b[j] = 1.0 + alpha_dt * 0.5 * r;
-                tri_c[j] = 0.0;
-                tri_r[j] = rhs[i * nv + j];
-            } else {
-                let a = 0.5 * xi2 * vj;
-                let b = kappa * (theta - vj);
-                tri_a[j] = -alpha_dt * (a * sv.d2_m + b * sv.d1_m);
-                tri_b[j] = 1.0 - alpha_dt * (a * sv.d2_0 + b * sv.d1_0 - 0.5 * r);
-                tri_c[j] = -alpha_dt * (a * sv.d2_p + b * sv.d1_p);
-                tri_r[j] = rhs[i * nv + j];
-            }
-        }
+        tri_r.copy_from_slice(&rhs[i * nv..(i + 1) * nv]);
         thomas_solve_inplace(tri_a, tri_b, tri_c, tri_r, tri_sol, tri_cp, tri_dp)?;
         for j in 0..nv {
             out[i * nv + j] = tri_sol[j];

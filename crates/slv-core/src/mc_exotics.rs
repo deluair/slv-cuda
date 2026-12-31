@@ -16,10 +16,10 @@ pub struct McConfig {
     pub n_paths: usize,
     /// Number of uniform time steps (refined to include all payoff observation dates).
     pub n_steps: usize,
-    /// Use Joe-Kuo Sobol QMC when total dimension `(n_assets * 2 * n_steps) <= 256`;
+    /// Use Sobol QMC when total dimension `(n_assets * 2 * n_steps) <= 320`;
     /// otherwise or when `use_sobol == false`, uses Xoshiro256++ with antithetic variates.
     pub use_sobol: bool,
-    /// Deterministic seed (for PRNG / randomized Sobol scramble shift).
+    /// Deterministic seed (for PRNG only).
     pub seed: u64,
     /// Enable Brownian-bridge continuity correction on continuous/discrete barriers.
     pub brownian_bridge: bool,
@@ -60,7 +60,7 @@ impl MultiAssetSlvModel {
                 "MultiAssetSlvModel requires >= 1 asset".to_string(),
             ));
         }
-        if spot_corr.len() != m * m {
+        if spot_corr.len() != m * m || spot_corr.iter().any(|x| !x.is_finite() || x.abs() > 1.0) {
             return Err(SlvError::InvalidInput(
                 "spot_corr must be M x M row-major".to_string(),
             ));
@@ -217,23 +217,11 @@ impl ExoticPayoff {
         match self {
             Self::Vanilla { expiry, .. } => vec![*expiry],
             Self::DiscreteBarrier {
-                monitoring_times,
-                expiry,
-                ..
-            } => {
-                let mut v = monitoring_times.clone();
-                v.push(*expiry);
-                v
+                monitoring_times, ..
             }
-            Self::DoubleNoTouch {
-                monitoring_times,
-                expiry,
-                ..
-            } => {
-                let mut v = monitoring_times.clone();
-                v.push(*expiry);
-                v
-            }
+            | Self::DoubleNoTouch {
+                monitoring_times, ..
+            } => monitoring_times.clone(),
             Self::Cliquet { reset_times, .. } => reset_times.clone(),
             Self::WorstOfPhoenix { obs_times, .. } => obs_times.clone(),
             Self::Tarf { fixing_times, .. } => fixing_times.clone(),
@@ -246,11 +234,11 @@ impl ExoticPayoff {
 pub struct McGreeksResult {
     /// Monte Carlo present value estimate.
     pub price: f64,
-    /// Monte Carlo standard error (`std / sqrt(N_pairs)`).
+    /// Pair-mean sample standard error (heuristic for deterministic QMC) (`std / sqrt(N_pairs)`).
     pub std_error: f64,
     /// Pathwise / Reverse-Mode AAD spot deltas `dV / dS_i` for each asset `i`.
     pub deltas: Vec<f64>,
-    /// Pathwise / Reverse-Mode AAD vegas `dV / d(sigma_0_i)` (`dV / d(sqrt(v0_i))`, scaled by `L`) for each asset `i`.
+    /// Parallel diffusion scale sensitivity in initial volatility units, freezing QE variance and drift.
     pub vegas: Vec<f64>,
     /// Cross-Gamma matrix `d^2V / (dS_i dS_j)` (`M x M`, computed via CRN pathwise-AAD adjoint sensitivities).
     pub cross_gamma: Vec<f64>,
@@ -267,6 +255,7 @@ struct TapeNode {
 
 /// Minimal zero-allocation-per-op Reverse-Mode AAD tape for pricing paths.
 struct AadTape {
+    recording: bool,
     nodes: Vec<TapeNode>,
     adjoints: Vec<f64>,
 }
@@ -274,6 +263,7 @@ struct AadTape {
 impl AadTape {
     fn with_capacity(cap: usize) -> Self {
         Self {
+            recording: cap > 0,
             nodes: Vec::with_capacity(cap),
             adjoints: Vec::with_capacity(cap),
         }
@@ -286,6 +276,9 @@ impl AadTape {
 
     #[inline]
     fn leaf(&mut self) -> usize {
+        if !self.recording {
+            return 0;
+        }
         let id = self.nodes.len();
         self.nodes.push(TapeNode {
             lhs: id,
@@ -298,6 +291,9 @@ impl AadTape {
 
     #[inline]
     fn unary(&mut self, arg: usize, deriv: f64) -> usize {
+        if !self.recording {
+            return 0;
+        }
         let id = self.nodes.len();
         self.nodes.push(TapeNode {
             lhs: arg,
@@ -310,6 +306,9 @@ impl AadTape {
 
     #[inline]
     fn binary(&mut self, lhs: usize, rhs: usize, dl: f64, dr: f64) -> usize {
+        if !self.recording {
+            return 0;
+        }
         let id = self.nodes.len();
         self.nodes.push(TapeNode { lhs, rhs, dl, dr });
         id
@@ -508,7 +507,7 @@ impl SlvMonteCarloEngine {
 
         match payoff {
             ExoticPayoff::Vanilla { strike, .. } => {
-                if *strike <= 0.0 {
+                if !strike.is_finite() || *strike <= 0.0 {
                     return Err(SlvError::InvalidInput(
                         "Vanilla strike must be > 0".to_string(),
                     ));
@@ -521,7 +520,13 @@ impl SlvMonteCarloEngine {
                 monitoring_times,
                 ..
             } => {
-                if *strike <= 0.0 || *barrier <= 0.0 || *rebate < 0.0 || monitoring_times.is_empty()
+                if !strike.is_finite()
+                    || !barrier.is_finite()
+                    || !rebate.is_finite()
+                    || *strike <= 0.0
+                    || *barrier <= 0.0
+                    || *rebate < 0.0
+                    || monitoring_times.is_empty()
                 {
                     return Err(SlvError::InvalidInput(
                         "Invalid DiscreteBarrier parameters".to_string(),
@@ -535,7 +540,10 @@ impl SlvMonteCarloEngine {
                 monitoring_times,
                 ..
             } => {
-                if *lower_barrier <= 0.0
+                if !lower_barrier.is_finite()
+                    || !upper_barrier.is_finite()
+                    || !notional.is_finite()
+                    || *lower_barrier <= 0.0
                     || *upper_barrier <= *lower_barrier
                     || *notional <= 0.0
                     || monitoring_times.is_empty()
@@ -553,7 +561,10 @@ impl SlvMonteCarloEngine {
                 global_cap,
                 notional,
             } => {
-                if reset_times.is_empty()
+                if [local_floor, local_cap, global_floor, global_cap, notional]
+                    .iter()
+                    .any(|v| !v.is_finite())
+                    || reset_times.is_empty()
                     || local_cap < local_floor
                     || global_cap < global_floor
                     || *notional <= 0.0
@@ -569,9 +580,23 @@ impl SlvMonteCarloEngine {
                 coupon_barrier,
                 knock_in_barrier,
                 notional,
+                coupon_rate,
+                put_strike_level,
                 ..
             } => {
-                if obs_times.is_empty()
+                if [
+                    notional,
+                    coupon_rate,
+                    put_strike_level,
+                    autocall_level,
+                    coupon_barrier,
+                    knock_in_barrier,
+                ]
+                .iter()
+                .any(|v| !v.is_finite())
+                    || *put_strike_level <= 0.0
+                    || *coupon_rate < 0.0
+                    || obs_times.is_empty()
                     || *autocall_level <= 0.0
                     || *coupon_barrier <= 0.0
                     || *knock_in_barrier <= 0.0
@@ -588,9 +613,13 @@ impl SlvMonteCarloEngine {
                 notional_per_fixing,
                 target_cap,
                 downside_leverage,
-                ..
+                downside_trigger,
             } => {
-                if fixing_times.is_empty()
+                if [strike, notional_per_fixing, target_cap, downside_leverage]
+                    .iter()
+                    .any(|v| !v.is_finite())
+                    || downside_trigger.is_some_and(|x| !x.is_finite() || x <= 0.0 || x > *strike)
+                    || fixing_times.is_empty()
                     || *strike <= 0.0
                     || *notional_per_fixing <= 0.0
                     || *target_cap <= 0.0
@@ -604,34 +633,31 @@ impl SlvMonteCarloEngine {
         }
 
         let obs_times = payoff.observation_times();
-        let mut grid_times = Vec::with_capacity(cfg.n_steps + obs_times.len() + 1);
-        grid_times.push(0.0);
-        for k in 1..=cfg.n_steps {
-            grid_times.push(expiry * (k as f64) / (cfg.n_steps as f64));
+        let tol = 16.0 * f64::EPSILON * expiry;
+        if obs_times
+            .iter()
+            .any(|t| !t.is_finite() || *t <= tol || *t > expiry)
+            || obs_times.windows(2).any(|w| w[1] - w[0] <= tol)
+        {
+            return Err(SlvError::InvalidInput(
+                "Observation dates must increase in (0, expiry]".into(),
+            ));
         }
-        for &ot in &obs_times {
-            if ot > 0.0 && ot <= expiry {
-                grid_times.push(ot);
-            }
-        }
+        let mut grid_times: Vec<_> = (0..=cfg.n_steps)
+            .map(|k| expiry * (k as f64 / cfg.n_steps as f64))
+            .collect();
+        grid_times.extend_from_slice(&obs_times);
         grid_times.sort_by(f64::total_cmp);
-        grid_times.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
-
-        let n_steps_eff = grid_times.len() - 1;
-        let mut obs_step_flags = vec![false; n_steps_eff + 1];
-        for &ot in &obs_times {
-            if ot > 0.0 && ot <= expiry {
-                let mut best_idx = n_steps_eff;
-                let mut best_dist = f64::INFINITY;
-                for (si, &gt) in grid_times.iter().enumerate().skip(1) {
-                    let d = (gt - ot).abs();
-                    if d < best_dist {
-                        best_dist = d;
-                        best_idx = si;
-                    }
-                }
-                obs_step_flags[best_idx] = true;
-            }
+        grid_times.dedup_by(|a, b| (*a - *b).abs() <= tol);
+        let continuous = cfg.brownian_bridge
+            && matches!(
+                payoff,
+                ExoticPayoff::DiscreteBarrier { .. } | ExoticPayoff::DoubleNoTouch { .. }
+            );
+        let mut obs_step_flags = vec![continuous; grid_times.len()];
+        for t in obs_times {
+            let i = grid_times.partition_point(|x| *x < t - tol);
+            obs_step_flags[i] = true;
         }
         Ok((grid_times, obs_step_flags))
     }
@@ -772,8 +798,9 @@ impl SlvMonteCarloEngine {
         }
 
         struct ThreadAccum {
-            sum_pv: f64,
-            sum_pv2: f64,
+            count: f64,
+            mean: f64,
+            m2: f64,
             sum_delta: Vec<f64>,
             sum_vega: Vec<f64>,
         }
@@ -795,9 +822,12 @@ impl SlvMonteCarloEngine {
             let mut z_corr_s = vec![0.0_f64; m];
             let mut z_v = vec![0.0_f64; m];
 
-            let mut tape = AadTape::with_capacity(n_steps * m * 16 + 128);
-            let mut sum_pv = 0.0_f64;
-            let mut sum_pv2 = 0.0_f64;
+            let mut tape = AadTape::with_capacity(if compute_aad {
+                n_steps * m * 16 + 128
+            } else {
+                0
+            });
+            let (mut mean, mut m2) = (0.0, 0.0);
             let mut sum_delta = vec![0.0_f64; m];
             let mut sum_vega = vec![0.0_f64; m];
 
@@ -871,7 +901,10 @@ impl SlvMonteCarloEngine {
                         val: 1.0,
                         id: tape.leaf(),
                     };
-                    let mut phoenix_unpaid_coupons = 0.0_f64;
+                    let mut phoenix_unpaid_coupons = AadVar {
+                        val: 0.0,
+                        id: tape.leaf(),
+                    };
                     let mut tarf_accrued = AadVar {
                         val: 0.0,
                         id: tape.leaf(),
@@ -898,7 +931,6 @@ impl SlvMonteCarloEngine {
                         let t_prev = grid_times[step - 1];
                         let t_curr = grid_times[step];
                         let dt = t_curr - t_prev;
-                        let sqrt_dt = dt.sqrt();
 
                         for a in 0..m {
                             z_v[a] = sign * normals_buf[offset + 2 * a];
@@ -918,32 +950,48 @@ impl SlvMonteCarloEngine {
                         let mut step_sig0_scale = 0.0_f64;
                         for a in 0..m {
                             s_prev_vars[a] = s_vars[a];
-                            let lev = model.assets[a].leverage.eval(s_vars[a].val, t_prev);
+                            let (lev, dlev) = model.assets[a]
+                                .leverage
+                                .eval_with_slope(s_vars[a].val, t_prev);
                             let v_old = v_cur[a].max(0.0);
 
                             // Exact Andersen (2008) QE variance + martingale-corrected log-spot step
                             let sc = &step_consts[(step - 1) * m + a];
+                            // Rotate each independent residual against the correlated spot
+                            // driver, preserving the requested instantaneous spot covariance.
+                            let c = sc.one_minus_rho2.sqrt();
+                            let zv = sc.rho * z_corr_s[a] + c * z_v[a];
+                            let zp = c * z_corr_s[a] - sc.rho * z_v[a];
                             let (v_next, drift_const, lin_term, quad_term) =
-                                sc.step(v_old, lev, z_v[a], z_corr_s[a]);
+                                sc.step(v_old, lev, zv, zp);
                             if a == 0 {
                                 let v_avg = 0.5 * (v_old + v_next).max(1e-8);
                                 step_sig0_scale = lev * (v_avg / v0_override[0]).sqrt();
                             }
 
                             // Scale volatility terms by `scale = sig0_vars[a] / sqrt(v0_override[a])`
-                            // so Reverse-Mode AAD captures exact parallel Vega `dV / d(sqrt(v0))`.
+                            // for parallel diffusion risk with variance and QE drift frozen.
                             let scale_var =
                                 aad_div_const(&mut tape, sig0_vars[a], v0_override[a].sqrt());
                             let scale2_var = aad_mul(&mut tape, scale_var, scale_var);
                             let lin_var = aad_scale(&mut tape, scale_var, lin_term);
                             let quad_var = aad_scale(&mut tape, scale2_var, quad_term);
                             let vol_sum = aad_add(&mut tape, lin_var, quad_var);
-                            let exponent = aad_add_const(&mut tape, vol_sum, drift_const);
+                            let mut exponent = aad_add_const(&mut tape, vol_sum, drift_const);
+                            if compute_aad && dlev != 0.0 {
+                                let h = lev * 1e-5;
+                                let log_step = |l| {
+                                    let (_, d, b, q) = sc.step(v_old, l, zv, zp);
+                                    d + b + q
+                                };
+                                let slope =
+                                    dlev * (log_step(lev + h) - log_step(lev - h)) / (2.0 * h);
+                                exponent.id = tape.binary(exponent.id, s_vars[a].id, 1.0, slope);
+                            }
                             let exp_factor = aad_exp(&mut tape, exponent);
                             s_vars[a] = aad_mul(&mut tape, s_vars[a], exp_factor);
                             v_cur[a] = v_next;
                         }
-                        let _ = sqrt_dt;
 
                         // Apply monitoring / fixing / autocall events at observation steps
                         if obs_step_flags[step] {
@@ -1224,21 +1272,20 @@ impl SlvMonteCarloEngine {
                                             id: leaf,
                                         }
                                     };
-                                    let mult = if *memory_coupon {
-                                        phoenix_unpaid_coupons += 1.0;
-                                        let paid_units = phoenix_unpaid_coupons;
-                                        if worst.val >= *coupon_barrier {
-                                            phoenix_unpaid_coupons = 0.0;
-                                        }
-                                        paid_units
+                                    let paid = if *memory_coupon {
+                                        let due =
+                                            aad_add_const(&mut tape, phoenix_unpaid_coupons, 1.0);
+                                        let paid = aad_mul(&mut tape, due, cpn_ind);
+                                        phoenix_unpaid_coupons = aad_sub(&mut tape, due, paid);
+                                        paid
                                     } else {
-                                        1.0
+                                        cpn_ind
                                     };
-                                    let alive_cpn = aad_mul(&mut tape, phoenix_alive, cpn_ind);
+                                    let alive_cpn = aad_mul(&mut tape, phoenix_alive, paid);
                                     let cpn_amt = aad_scale(
                                         &mut tape,
                                         alive_cpn,
-                                        *notional * *coupon_rate * mult * df_t,
+                                        *notional * *coupon_rate * df_t,
                                     );
                                     phoenix_pv = aad_add(&mut tape, phoenix_pv, cpn_amt);
 
@@ -1446,35 +1493,39 @@ impl SlvMonteCarloEngine {
                     }
                 }
 
-                sum_pv += pair_pv;
-                sum_pv2 += pair_pv * pair_pv;
+                if !pair_pv.is_finite() {
+                    return Err(SlvError::NumericalError("Nonfinite path payoff".into()));
+                }
+                let diff = pair_pv - mean;
+                mean += diff / (p_idx - start + 1) as f64;
+                m2 += diff * (pair_pv - mean);
             }
 
             Ok(ThreadAccum {
-                sum_pv,
-                sum_pv2,
+                count: (end - start) as f64,
+                mean,
+                m2,
                 sum_delta,
                 sum_vega,
             })
         })?;
 
-        let mut total_pv = 0.0_f64;
-        let mut total_pv2 = 0.0_f64;
+        let (mut n_f, mut price, mut m2) = (0.0, 0.0, 0.0);
         let mut total_delta = vec![0.0_f64; m];
         let mut total_vega = vec![0.0_f64; m];
         for ac in accums {
-            total_pv += ac.sum_pv;
-            total_pv2 += ac.sum_pv2;
+            let diff = ac.mean - price;
+            let n = n_f + ac.count;
+            m2 += ac.m2 + diff * diff * n_f * ac.count / n;
+            price += diff * ac.count / n;
+            n_f = n;
             for a in 0..m {
                 total_delta[a] += ac.sum_delta[a];
                 total_vega[a] += ac.sum_vega[a];
             }
         }
 
-        let n_f = half_paths as f64;
-        let price = total_pv / n_f;
-        let var = ((total_pv2 / n_f) - price * price).max(0.0);
-        let std_error = (var / n_f).sqrt();
+        let std_error = (m2 / (n_f * (n_f - 1.0))).sqrt();
         for d in &mut total_delta {
             *d /= n_f;
         }

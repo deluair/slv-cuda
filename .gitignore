@@ -6,3 +6,12 @@ __pycache__/
 .ruff_cache/
 benchmarks/c_ref
 benchmarks/workload.json
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta

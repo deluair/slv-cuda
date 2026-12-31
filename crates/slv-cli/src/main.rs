@@ -4,6 +4,7 @@
 //! CLI entry point (`slv`) for `slv-core` stochastic local volatility, SSVI/Dupire,
 //! 2D ADI PDE, and correlated multi-asset exotic Monte Carlo + AAD Greeks.
 
+mod market;
 use slv_core::{
     black_scholes_barrier_price, black_scholes_double_barrier_out_price, black_scholes_greeks,
     black_scholes_price, default_num_threads, AdiScheme, BarrierKind, ExoticPayoff, FdGridConfig,
@@ -291,6 +292,8 @@ fn run_parity() -> Result<String, SlvError> {
   \"ssvi_arbitrage_free\": {},\n\
   \"ssvi_min_g_density\": {:.12e},\n\
   \"ssvi_min_dw_dt\": {:.12e},\n\
+  \"fp_peak_mass_correction\": {:.12e},\n\
+  \"fp_clipped_mass\": {:.12e},\n\
   \"slv_fp_final_mass\": {:.12e},\n\
   \"slv_dupire_reprice_max_diff\": {max_slv_dupire_diff:.12e},\n\
   \"mc_bs_price_diff\": {mc_bs_price_diff:.12e},\n\
@@ -298,7 +301,12 @@ fn run_parity() -> Result<String, SlvError> {
   \"mc_bs_vega_diff\": {mc_bs_vega_diff:.12e},\n\
   \"mc_bs_gamma_diff\": {mc_bs_gamma_diff:.12e}\n\
 }}",
-        arb.is_arbitrage_free, arb.min_g_density, arb.min_dw_dt, slv_fp.final_mass,
+        arb.is_arbitrage_free,
+        arb.min_g_density,
+        arb.min_dw_dt,
+        slv_fp.peak_mass_correction,
+        slv_fp.clipped_mass,
+        slv_fp.final_mass,
     ))
 }
 
@@ -491,37 +499,60 @@ fn run_mc_exotics(n_paths: usize, n_steps: usize) -> Result<String, SlvError> {
 fn run_core(args: &[String]) -> Result<(), SlvError> {
     if has_flag(args, "--help") || has_flag(args, "-h") {
         println!(
-            "slv — Stochastic Local Volatility & Exotic Derivatives Engine\n\
+            "slv - Stochastic Local Volatility & Exotic Derivatives Engine\n\
              Usage:\n\
                slv --mode parity\n\
                slv --mode bench [--paths 32768] [--steps 64] [--nx 121] [--nv 51] [--nt 80] [--out path.json]\n\
                slv --mode mc-exotics [--paths 16384] [--steps 48]\n\
-               slv --mode ssvi-dupire\n\
-               slv --mode slv-calibrate\n\
+               slv --mode replay --input chain.csv --history industry.csv\n\
+               slv --mode market --input chain.csv|chain.json\n\
+               slv --mode ssvi-dupire [--input chain.csv]\n\
+               slv --mode slv-calibrate [--input chain.csv]\n\
                slv --mode fdm-price"
         );
         return Ok(());
     }
 
     let mode = parse_flag_value(args, "--mode").unwrap_or_else(|| "parity".to_string());
-    let n_paths = parse_flag_value(args, "--paths")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(32_768);
-    let n_steps = parse_flag_value(args, "--steps")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(64);
-    let nx = parse_flag_value(args, "--nx")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(121);
-    let nv = parse_flag_value(args, "--nv")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(51);
-    let nt = parse_flag_value(args, "--nt")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(80);
+    let numeric = |flag: &str, default: usize| -> Result<usize, SlvError> {
+        if !has_flag(args, flag) {
+            return Ok(default);
+        }
+        parse_flag_value(args, flag)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| SlvError::InvalidInput(format!("Invalid {flag}")))
+    };
+    let n_paths = numeric("--paths", 32_768)?;
+    let n_steps = numeric("--steps", 64)?;
+    let nx = numeric("--nx", 121)?;
+    let nv = numeric("--nv", 51)?;
+    let nt = numeric("--nt", 80)?;
+    if has_flag(args, "--input")
+        && (!matches!(
+            mode.as_str(),
+            "market" | "replay" | "ssvi-dupire" | "slv-calibrate"
+        ) || parse_flag_value(args, "--input").is_none())
+    {
+        return Err(SlvError::InvalidInput(
+            "Missing input path or mode does not accept --input".into(),
+        ));
+    }
 
     let out_json = match mode.as_str() {
         "parity" => run_parity()?,
+        "replay" => market::replay(
+            &parse_flag_value(args, "--input")
+                .ok_or_else(|| SlvError::InvalidInput("Missing --input".into()))?,
+            &parse_flag_value(args, "--history")
+                .ok_or_else(|| SlvError::InvalidInput("Missing --history".into()))?,
+            parse_flag_value(args, "--dump"),
+        )?,
+        "market" | "ssvi-dupire" if mode == "market" || has_flag(args, "--input") => market::fit(
+            &parse_flag_value(args, "--input")
+                .ok_or_else(|| SlvError::InvalidInput("Missing --input".into()))?,
+        )?
+        .1
+        .to_string(),
         "bench" => run_bench(n_paths, n_steps, nx, nv, nt)?,
         "mc-exotics" => run_mc_exotics(n_paths, n_steps)?,
         "ssvi-dupire" => {
@@ -535,21 +566,63 @@ fn run_core(args: &[String]) -> Result<(), SlvError> {
             )
         }
         "slv-calibrate" => {
-            let quotes = sample_ssvi_quotes(100.0, 0.03, 0.01)?;
-            let ssvi = SsviSurface::calibrate(100.0, 0.03, 0.01, &quotes)?;
-            let lv = LocalVolSurface::from_ssvi(&ssvi, 81, 33, 0.35, 2.5, 1.0)?;
-            let heston = HestonParams::new(100.0, 0.03, 0.01, 0.04, 2.0, 0.0484, 0.35, -0.60)?;
+            let (ssvi, horizon) = if let Some(path) = parse_flag_value(args, "--input") {
+                let (fit, _) = market::fit(&path)?;
+                let t = fit.expiries[0];
+                (fit, t)
+            } else {
+                let quotes = sample_ssvi_quotes(100.0, 0.03, 0.01)?;
+                (SsviSurface::calibrate(100.0, 0.03, 0.01, &quotes)?, 1.0)
+            };
+            let lv = LocalVolSurface::from_ssvi(&ssvi, 321, 97, 0.4, 2.5, horizon)?;
+            let variance = ssvi.theta_and_deriv(horizon).0 / horizon;
+            let heston = HestonParams::new(
+                ssvi.spot, ssvi.r, ssvi.q, variance, 2.0, variance, 0.35, -0.60,
+            )?;
             let fp = HestonSLVFDMModel::calibrate_fokker_planck(
                 heston,
                 &lv,
-                FokkerPlanckConfig::default(),
+                FokkerPlanckConfig {
+                    nx: 241,
+                    nv: 121,
+                    nt: 160,
+                    t_max: horizon,
+                    ..Default::default()
+                },
             )?;
-            let pt =
-                HestonSLVFDMModel::calibrate_particle(heston, &lv, ParticleCalibConfig::default())?;
-            format!(
-                "{{\"fp_mass\": {:.8}, \"fp_lev_range\": [{:.4}, {:.4}], \"particle_lev_range\": [{:.4}, {:.4}]}}",
-                fp.final_mass, fp.leverage_range.0, fp.leverage_range.1, pt.leverage_range.0, pt.leverage_range.1
-            )
+            let pt = HestonSLVFDMModel::calibrate_particle(
+                heston,
+                &lv,
+                ParticleCalibConfig {
+                    n_spots: 161,
+                    n_steps: 96,
+                    t_max: horizon,
+                    ..Default::default()
+                },
+            )?;
+            let k = ssvi.forward(horizon);
+            let iv = ssvi.implied_vol(k, horizon)?;
+            let reference =
+                black_scholes_price(ssvi.spot, k, ssvi.r, ssvi.q, iv, horizon, OptionType::Call)?;
+            let price = |process: &HestonSLVProcess, scheme| {
+                FdHestonLocalVolEngine::price(
+                    process,
+                    k,
+                    horizon,
+                    OptionType::Call,
+                    PdePayoffKind::European,
+                    FdGridConfig {
+                        nx: 301,
+                        nv: 101,
+                        nt: 160,
+                        scheme,
+                        ..Default::default()
+                    },
+                )
+                .map(|v| v.price)
+            };
+            serde_json::json!({"fp_mass":fp.final_mass,"peak_mass_correction":fp.peak_mass_correction,"clipped_mass":fp.clipped_mass,"fp_lev_range":fp.leverage_range,"particle_lev_range":pt.leverage_range,
+                "strike":k,"expiry":horizon,"ssvi_call":reference,"fp_cs":price(&fp.process,AdiScheme::CraigSneyd)?,"fp_mcs":price(&fp.process,AdiScheme::ModifiedCraigSneyd)?,"fp_hv":price(&fp.process,AdiScheme::HundsdorferVerwer)?,"particle_hv":price(&pt.process,AdiScheme::HundsdorferVerwer)?}).to_string()
         }
         "fdm-price" => {
             let heston = HestonParams::new(100.0, 0.03, 0.01, 0.04, 2.0, 0.04, 0.30, -0.60)?;

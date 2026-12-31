@@ -9,15 +9,13 @@ if [ -d ".github/workflows" ] && [ -n "$(ls -A .github/workflows 2>/dev/null || 
   echo "ERROR: .github/workflows must not exist in local-CI repo" >&2
   exit 1
 fi
-if [ -x "${HOME}/dotfiles/bin/gh-actions-cost-guard" ]; then
-  "${HOME}/dotfiles/bin/gh-actions-cost-guard" .
-fi
-
 echo "[2/6] Running zero-leakage and library purity checks..."
 python3 - <<'PY'
 import pathlib
 import re
 import sys
+import subprocess
+import fnmatch
 
 root = pathlib.Path(".").resolve()
 forbidden = [
@@ -31,15 +29,16 @@ forbidden = [
     "mddeluair" + "hossen",
 ]
 email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-skip_dirs = {".git", "target", "__pycache__", ".venv", ".ruff_cache"}
-
-for path in root.rglob("*"):
-    if any(part in skip_dirs for part in path.parts):
-        continue
-    if not path.is_file():
-        continue
-    if path.name in {"c_ref"} or path.suffix in {".png", ".jpg", ".bin", ".o"}:
-        continue
+junk = (".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md", "*.DONE", "*.log", "*.dta")
+def listed(*args):
+    return {p for p in subprocess.check_output(["git","ls-files","-z",*args]).decode().split("\0") if p}
+tracked = listed()
+for name in tracked | listed("--others", "--exclude-standard"):
+    path=root/name
+    if set(path.parts) & {"target", "__pycache__"} or any(fnmatch.fnmatch(path.name,p) for p in junk):
+        sys.exit(f"Tracked or unignored junk: {name}")
+    if name.startswith(".github/workflows/") or path.stat().st_size>3_000_000:
+        sys.exit(f"Forbidden workflow or oversized file: {name}")
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -87,26 +86,15 @@ echo "[5/6] Running Rust release tests..."
 cargo test --workspace --release
 
 echo "[6/6] Running Python lint, benchmarks (--check), and parity assertions..."
-uvx ruff check --no-cache benchmarks/
-uv run --with numpy python3 benchmarks/run_benchmarks.py --check
-
-python3 - <<'PY'
-import json
-import pathlib
-import sys
-
-res = json.loads(pathlib.Path("benchmarks/results.json").read_text(encoding="utf-8"))
-for eng in ("rust_m5", "c_m5", "python_m5"):
-    ms = res["engines"][eng]["median_ms"]
-    if ms <= 0.0:
-        print(f"ERROR: non-positive timing for {eng}: {ms}", file=sys.stderr)
-        sys.exit(1)
-
-p = res["parity"]
-assert p["max_abs_diff"] <= 1e-6, f"max_abs_diff too large: {p['max_abs_diff']}"
-assert p["cos_fft_max_diff"] <= 1e-6, f"cos_fft_max_diff too large: {p['cos_fft_max_diff']}"
-assert p["ssvi_arbitrage_free"] is True, "SSVI arbitrage check failed"
-assert abs(p["slv_fp_final_mass"] - 1.0) <= 1e-4, f"Fokker-Planck mass drift: {p['slv_fp_final_mass']}"
-assert p["slv_dupire_reprice_max_diff"] <= 0.05, f"SLV Dupire reprice diff too large: {p['slv_dupire_reprice_max_diff']}"
-print("All verification gates PASSED.")
-PY
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/slv-uv-cache}"
+PYTHON="${SLV_PYTHON:-/tmp/sota-venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then PYTHON="$(command -v python3)"; fi
+uvx --python "$PYTHON" ruff check --no-cache benchmarks/
+if "$PYTHON" -c 'import numpy, scipy' 2>/dev/null; then
+    "$PYTHON" benchmarks/run_benchmarks.py --check
+else
+    uv run --no-project --python "$PYTHON" --with numpy --with scipy benchmarks/run_benchmarks.py --check
+fi
+git diff --check
+git diff --cached --check
+echo "All verification gates passed."

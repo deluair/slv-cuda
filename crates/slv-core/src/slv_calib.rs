@@ -4,7 +4,7 @@
 //!    and Nadaraya-Watson kernel regression for `E[v_t | S_t = K]`.
 
 use crate::error::SlvError;
-use crate::heston::{qe_andersen_step_parts, HestonParams, HestonSLVProcess, LeverageSurface};
+use crate::heston::{HestonParams, HestonSLVProcess, LeverageSurface, QeStepConsts};
 use crate::math::{
     default_num_threads, parallel_for_chunks, thomas_solve_inplace, Xoshiro256PlusPlus,
 };
@@ -81,8 +81,12 @@ impl Default for ParticleCalibConfig {
 pub struct SlvCalibrationResult {
     /// Calibrated `HestonSLVProcess` ready for `FdHestonLocalVolEngine` and exotic Monte Carlo.
     pub process: HestonSLVProcess,
-    /// Total conserved probability mass at final step (Fokker-Planck) or `1.0` (Particle).
+    /// Mass after clipping, before the final normalization (Fokker-Planck) or `1.0` (Particle).
     pub final_mass: f64,
+    /// Largest absolute correction to unit mass across forward substeps.
+    pub peak_mass_correction: f64,
+    /// Integrated negative mass removed across all substeps.
+    pub clipped_mass: f64,
     /// Minimum and maximum leverage values observed across the calibrated surface.
     pub leverage_range: (f64, f64),
 }
@@ -98,7 +102,16 @@ impl HestonSLVFDMModel {
         local_vol: &LocalVolSurface,
         cfg: FokkerPlanckConfig,
     ) -> Result<SlvCalibrationResult, SlvError> {
-        if cfg.nx < 21 || cfg.nv < 15 || cfg.nt < 10 || cfg.t_max <= 0.0 {
+        if cfg.nx < 21
+            || cfg.nv < 15
+            || cfg.nt < 10
+            || !cfg.t_max.is_finite()
+            || cfg.t_max <= 0.0
+            || !cfg.leverage_bounds.0.is_finite()
+            || !cfg.leverage_bounds.1.is_finite()
+            || cfg.leverage_bounds.0 <= 0.0
+            || cfg.leverage_bounds.0 > cfg.leverage_bounds.1
+        {
             return Err(SlvError::InvalidInput(
                 "Invalid FokkerPlanckConfig grid dimensions".to_string(),
             ));
@@ -189,8 +202,8 @@ impl HestonSLVFDMModel {
         let mut cpv = vec![0.0; nv];
         let mut dpv = vec![0.0; nv];
 
-        let mut l_min_seen = f64::INFINITY;
-        let mut l_max_seen = 0.0_f64;
+        let mut l_min_seen = lev_slice.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut l_max_seen = lev_slice.iter().copied().fold(0.0, f64::max);
 
         let inv_dx = 1.0 / dx;
         let inv_dx2 = 1.0 / (dx * dx);
@@ -208,11 +221,12 @@ impl HestonSLVFDMModel {
             }
             for i in 1..(nx - 1) {
                 for j in 1..(nv - 1) {
-                    let g_pp = rho_xi * l_sl[i + 1] * v_grid[j + 1] * p_in[(i + 1) * nv + (j + 1)];
-                    let g_pm = rho_xi * l_sl[i + 1] * v_grid[j - 1] * p_in[(i + 1) * nv + (j - 1)];
-                    let g_mp = rho_xi * l_sl[i - 1] * v_grid[j + 1] * p_in[(i - 1) * nv + (j + 1)];
-                    let g_mm = rho_xi * l_sl[i - 1] * v_grid[j - 1] * p_in[(i - 1) * nv + (j - 1)];
-                    out[i * nv + j] = (g_pp - g_pm - g_mp + g_mm) * inv_4dxdv;
+                    // Transpose the interior mixed stencil. Each source has zero net flux.
+                    let g = rho_xi * l_sl[i] * v_grid[j] * p_in[i * nv + j] * inv_4dxdv;
+                    out[(i + 1) * nv + j + 1] += g;
+                    out[(i + 1) * nv + j - 1] -= g;
+                    out[(i - 1) * nv + j + 1] -= g;
+                    out[(i - 1) * nv + j - 1] += g;
                 }
             }
         };
@@ -303,6 +317,8 @@ impl HestonSLVFDMModel {
         };
 
         let mut final_mass = 1.0;
+        let mut peak_mass_correction = 0.0_f64;
+        let mut clipped_mass = 0.0;
         let mut l2_v = vec![0.0; n_tot];
         let mut cond_v_slice = vec![eff_heston.v0; nx];
 
@@ -419,7 +435,7 @@ impl HestonSLVFDMModel {
                         }
                         thomas_solve_inplace(&av, &bv, &cv, &rv, &mut solv, &mut cpv, &mut dpv)?;
                         for j in 0..nv {
-                            p_next[i * nv + j] = solv[j].max(0.0);
+                            p_next[i * nv + j] = solv[j];
                         }
                     }
                 } else {
@@ -622,15 +638,19 @@ impl HestonSLVFDMModel {
                         }
                         thomas_solve_inplace(&av, &bv, &cv, &rv, &mut solv, &mut cpv, &mut dpv)?;
                         for j in 0..nv {
-                            p_next[i * nv + j] = solv[j].max(0.0);
+                            p_next[i * nv + j] = solv[j];
                         }
                     }
                 }
 
                 // Renormalize small negative-truncation mass drift to maintain strict probability conservation
                 let mut mass = 0.0;
-                for &val in &p_next {
-                    mass += val * dx * dv;
+                for val in &mut p_next {
+                    if *val < 0.0 && val.is_finite() {
+                        clipped_mass -= *val * dx * dv;
+                        *val = 0.0;
+                    }
+                    mass += *val * dx * dv;
                 }
                 if mass <= 1e-12 || !mass.is_finite() {
                     return Err(SlvError::NumericalError(format!(
@@ -641,6 +661,7 @@ impl HestonSLVFDMModel {
                     *val /= mass;
                 }
                 final_mass = mass;
+                peak_mass_correction = peak_mass_correction.max((1.0 - mass).abs());
                 std::mem::swap(&mut p, &mut p_next);
             }
 
@@ -678,6 +699,8 @@ impl HestonSLVFDMModel {
         Ok(SlvCalibrationResult {
             process,
             final_mass,
+            peak_mass_correction,
+            clipped_mass,
             leverage_range: (l_min_seen, l_max_seen),
         })
     }
@@ -690,12 +713,24 @@ impl HestonSLVFDMModel {
         local_vol: &LocalVolSurface,
         cfg: ParticleCalibConfig,
     ) -> Result<SlvCalibrationResult, SlvError> {
-        if cfg.n_particles < 500 || cfg.n_steps < 5 || cfg.n_spots < 11 || cfg.t_max <= 0.0 {
+        if cfg.n_particles < 500
+            || cfg.n_steps < 5
+            || cfg.n_spots < 11
+            || !cfg.t_max.is_finite()
+            || cfg.t_max <= 0.0
+            || !cfg.leverage_bounds.0.is_finite()
+            || !cfg.leverage_bounds.1.is_finite()
+            || cfg.leverage_bounds.0 <= 0.0
+            || cfg.leverage_bounds.0 > cfg.leverage_bounds.1
+        {
             return Err(SlvError::InvalidInput(
                 "Invalid ParticleCalibConfig dimensions".to_string(),
             ));
         }
-        if !(0.0..=1.0).contains(&cfg.mixing) || cfg.bandwidth_mult <= 0.0 {
+        if !(0.0..=1.0).contains(&cfg.mixing)
+            || !cfg.bandwidth_mult.is_finite()
+            || cfg.bandwidth_mult <= 0.0
+        {
             return Err(SlvError::InvalidInput(
                 "Invalid mixing or bandwidth_mult in ParticleCalibConfig".to_string(),
             ));
@@ -737,39 +772,36 @@ impl HestonSLVFDMModel {
             .collect();
 
         // Fine projection grid for O(N_particles + N_bins) Nadaraya-Watson quartic kernel regression
-        let n_bins = 241usize;
-        let dx_bin = (2.0 * x_half) / ((n_bins - 1) as f64);
+        const N_BINS: usize = 241;
+        let dx_bin = (2.0 * x_half) / ((N_BINS - 1) as f64);
 
         let n_threads = default_num_threads();
         let mut lev_slice = lev_values[0..n_spots].to_vec();
-        let mut l_min_seen = f64::INFINITY;
-        let mut l_max_seen = 0.0_f64;
+        let mut l_min_seen = lev_slice.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut l_max_seen = lev_slice.iter().copied().fold(0.0, f64::max);
 
-        let rho = eff_heston.rho;
+        let qe = QeStepConsts::new(&eff_heston, dt);
+        let chunk = n_p.div_ceil(n_threads);
+        let mut bins = vec![([0.0; N_BINS], [0.0; N_BINS], 0.0, 0.0); n_p.div_ceil(chunk)];
 
         for step in 1..=n_steps {
-            let t_prev = ((step - 1) as f64) * dt;
             let t_curr = (step as f64) * dt;
 
             // Parallel particle step + variance & log-spot deposit into thread-local kernel bins
             let lev_ref = &lev_slice;
 
             // Split mutable slices cleanly via std::thread::scope
-            let chunk = n_p.div_ceil(n_threads);
-            let mut x_chunks: Vec<&mut [f64]> = x_particles.chunks_mut(chunk).collect();
-            let mut v_chunks: Vec<&mut [f64]> = v_particles.chunks_mut(chunk).collect();
-            let mut r_chunks: Vec<&mut [Xoshiro256PlusPlus]> = rngs.chunks_mut(chunk).collect();
-
-            let thread_bins: Vec<(Vec<f64>, Vec<f64>, f64, f64)> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(x_chunks.len());
-                for ((xc, vc), rc) in x_chunks
-                    .drain(..)
-                    .zip(v_chunks.drain(..))
-                    .zip(r_chunks.drain(..))
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(bins.len());
+                for (((xc, vc), rc), (bin_w, bin_wv, sx, sx2)) in x_particles
+                    .chunks_mut(chunk)
+                    .zip(v_particles.chunks_mut(chunk))
+                    .zip(rngs.chunks_mut(chunk))
+                    .zip(&mut bins)
                 {
                     handles.push(s.spawn(move || {
-                        let mut bin_w = vec![0.0_f64; n_bins];
-                        let mut bin_wv = vec![0.0_f64; n_bins];
+                        bin_w.fill(0.0);
+                        bin_wv.fill(0.0);
                         let mut sum_x = 0.0_f64;
                         let mut sum_x2 = 0.0_f64;
 
@@ -785,19 +817,7 @@ impl HestonSLVFDMModel {
                             let lev = lev_ref[gi] + gf * (lev_ref[gi + 1] - lev_ref[gi]);
 
                             let (z1, z2) = rc[idx].next_normal_pair();
-                            let (v_next, drift_c, lin_t, quad_t) = qe_andersen_step_parts(
-                                v_i,
-                                eff_heston.kappa,
-                                eff_heston.theta,
-                                eff_heston.xi,
-                                rho,
-                                lev,
-                                eff_heston.r,
-                                eff_heston.q,
-                                dt,
-                                z1,
-                                z2,
-                            );
+                            let (v_next, drift_c, lin_t, quad_t) = qe.step(v_i, lev, z1, z2);
                             let x_next = x_i + drift_c + lin_t + quad_t;
 
                             xc[idx] = x_next;
@@ -807,39 +827,31 @@ impl HestonSLVFDMModel {
 
                             // Cloud-in-Cell deposit onto fine 1D bins for kernel regression
                             let pos_b =
-                                ((x_next + x_half) / dx_bin).clamp(0.0, (n_bins - 1) as f64 - 1e-9);
-                            let bi = (pos_b.floor() as usize).min(n_bins - 2);
+                                ((x_next + x_half) / dx_bin).clamp(0.0, (N_BINS - 1) as f64 - 1e-9);
+                            let bi = (pos_b.floor() as usize).min(N_BINS - 2);
                             let bf = pos_b - (bi as f64);
                             bin_w[bi] += 1.0 - bf;
                             bin_w[bi + 1] += bf;
                             bin_wv[bi] += (1.0 - bf) * v_next;
                             bin_wv[bi + 1] += bf * v_next;
                         }
-                        let _ = t_prev;
-                        (bin_w, bin_wv, sum_x, sum_x2)
+                        *sx = sum_x;
+                        *sx2 = sum_x2;
                     }));
                 }
-                let mut out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    if let Ok(v) = h.join() {
-                        out.push(v);
-                    }
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| SlvError::NumericalError("Particle worker failed".into()))?;
                 }
-                out
-            });
-
-            if thread_bins.is_empty() {
-                return Err(SlvError::NumericalError(
-                    "Particle calibration worker threads failed".to_string(),
-                ));
-            }
-
-            let mut total_w = vec![0.0_f64; n_bins];
-            let mut total_wv = vec![0.0_f64; n_bins];
+                Ok::<(), SlvError>(())
+            })?;
+            let mut total_w = [0.0; N_BINS];
+            let mut total_wv = [0.0; N_BINS];
             let mut sum_x = 0.0;
             let mut sum_x2 = 0.0;
-            for (bw, bwv, sx, sx2) in thread_bins {
-                for b in 0..n_bins {
+            for (bw, bwv, sx, sx2) in &bins {
+                for b in 0..N_BINS {
                     total_w[b] += bw[b];
                     total_wv[b] += bwv[b];
                 }
@@ -861,7 +873,7 @@ impl HestonSLVFDMModel {
                 let mut num = 0.0;
                 let mut den = 0.0;
                 let b_lo = (center_b - half_win).max(0) as usize;
-                let b_hi = (center_b + half_win).min((n_bins - 1) as isize) as usize;
+                let b_hi = (center_b + half_win).min((N_BINS - 1) as isize) as usize;
                 for b in b_lo..=b_hi {
                     let xb = -x_half + (b as f64) * dx_bin;
                     let u = (xi - xb) / bw;
@@ -895,6 +907,8 @@ impl HestonSLVFDMModel {
         Ok(SlvCalibrationResult {
             process,
             final_mass: 1.0,
+            peak_mass_correction: 0.0,
+            clipped_mass: 0.0,
             leverage_range: (l_min_seen, l_max_seen),
         })
     }
@@ -920,6 +934,7 @@ impl HestonSLVFDMModel {
         let half_paths = n_paths.div_ceil(2);
         let n_threads = default_num_threads();
 
+        let qe = QeStepConsts::new(h, dt);
         let partial_sums = parallel_for_chunks(half_paths, n_threads, |tid, start, end| {
             let mut rng = Xoshiro256PlusPlus::new(
                 seed ^ ((tid as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95)),
@@ -943,9 +958,7 @@ impl HestonSLVFDMModel {
                         let z_perp = sign * z2;
                         let s_cur = h.spot * x_cur.exp();
                         let l_val = lev.eval(s_cur, t);
-                        let (v_next, drift_c, lin_t, quad_t) = qe_andersen_step_parts(
-                            *v_cur, h.kappa, h.theta, h.xi, h.rho, l_val, h.r, h.q, dt, zv, z_perp,
-                        );
+                        let (v_next, drift_c, lin_t, quad_t) = qe.step(*v_cur, l_val, zv, z_perp);
                         *x_cur += drift_c + lin_t + quad_t;
                         *v_cur = v_next;
                     }
